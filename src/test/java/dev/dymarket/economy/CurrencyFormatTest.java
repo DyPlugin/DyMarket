@@ -61,4 +61,28 @@ class CurrencyFormatTest {
             Locale.setDefault(previous);
         }
     }
+
+    @Test void toDoubleMatchesTheExactValue() {
+        long[] samples = {0, 1, -1, 5, 99, 100, 125_050, -125_050, 123_456_789_012L, (1L << 53) - 1, 1L << 53, Long.MAX_VALUE / 4};
+        for (Currency currency : new Currency[]{US, WHOLE}) for (long minor : samples) {
+            double exact = java.math.BigDecimal.valueOf(minor).movePointLeft(currency.decimals()).doubleValue();
+            assertEquals(exact, currency.toDouble(minor), currency.id() + " " + minor);
+        }
+    }
+
+    @Test void cachedFormattersGiveTheSameTextAcrossThreads() throws Exception {
+        String expected = CurrencyFormat.format(US, 125_050) + "|" + CurrencyFormat.format(TR, 125_050);
+        java.util.List<String> seen = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        Thread[] threads = new Thread[4];
+        for (int t = 0; t < threads.length; t++) {
+            threads[t] = new Thread(() -> {
+                for (int i = 0; i < 200; i++) seen.add(CurrencyFormat.format(US, 125_050) + "|" + CurrencyFormat.format(TR, 125_050));
+            });
+            threads[t].start();
+        }
+        for (Thread thread : threads) thread.join();
+        assertEquals(800, seen.size());
+        assertTrue(seen.stream().allMatch(expected::equals));
+        assertEquals("$1,250.50", CurrencyFormat.format(US, 125_050), "the same again after the cache is warm");
+    }
 }

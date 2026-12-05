@@ -16,6 +16,7 @@ import org.bukkit.entity.Player;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.UUID;
 
 /** /pay &lt;player&gt; &lt;amount&gt; [currency] [confirm]. */
 public final class PayCommand implements CommandExecutor, TabCompleter {
@@ -37,6 +38,10 @@ public final class PayCommand implements CommandExecutor, TabCompleter {
         }
         if (!sender.hasPermission("dymarket.pay")) {
             plugin.messages().send(sender, "general.no-permission");
+            return true;
+        }
+        if (args.length == 1 && CommandWords.is(args[0], "toggle")) {
+            toggle(player);
             return true;
         }
         if (args.length < 2) {
@@ -93,6 +98,10 @@ public final class PayCommand implements CommandExecutor, TabCompleter {
                 Commands.reply(plugin, sender, "pay.self");
                 return;
             }
+            if (Commands.refusesPayments(plugin, target.id())) {
+                Commands.reply(plugin, sender, "pay.blocked", Commands.values("{player}", target.display()));
+                return;
+            }
             TransactionResult result = plugin.economy().transfer(player.getUniqueId(), target.id(), currency, amount, TransactionKind.PAY, null);
             Map<String, String> values = Commands.money(currency, amount);
             values.put("{player}", target.display());
@@ -113,9 +122,39 @@ public final class PayCommand implements CommandExecutor, TabCompleter {
         return true;
     }
 
+    /** /pay toggle: turns payments from other players to this player off or back on (pay.allow-toggle). */
+    private void toggle(Player player) {
+        if (!plugin.getConfig().getBoolean("pay.allow-toggle", true)) {
+            plugin.messages().send(player, "general.feature-disabled");
+            return;
+        }
+        if (!player.hasPermission("dymarket.pay.toggle")) {
+            plugin.messages().send(player, "general.no-permission");
+            return;
+        }
+        UUID id = player.getUniqueId();
+        boolean blocked = !plugin.payBlocked().contains(id);
+        if (blocked) plugin.payBlocked().add(id);
+        else plugin.payBlocked().remove(id);
+        plugin.io().execute(() -> {
+            try {
+                plugin.store().setPayBlocked(id, blocked);
+            } catch (Exception failure) {
+                plugin.getLogger().warning("Could not save a payment setting: " + failure.getMessage());
+            }
+        });
+        plugin.messages().send(player, blocked ? "pay.toggled-off" : "pay.toggled-on",
+                Commands.values("{command}", "/" + "pay " + CommandWords.display("toggle", Commands.turkish(plugin, player))));
+    }
+
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
-        if (args.length == 1) return Commands.onlineNames(args[0]);
+        if (args.length == 1) {
+            List<String> options = new java.util.ArrayList<>(Commands.onlineNames(args[0]));
+            if (plugin.getConfig().getBoolean("pay.allow-toggle", true) && sender.hasPermission("dymarket.pay.toggle"))
+                options.addAll(Commands.complete(args[0], List.of(CommandWords.display("toggle", Commands.turkish(plugin, sender)))));
+            return options;
+        }
         if (args.length == 2) return Commands.amountHints(args[1]);
         if (args.length == 3) return Commands.complete(args[2], plugin.currencies().all().stream().filter(Currency::transferable).map(Currency::id).toList());
         return List.of();

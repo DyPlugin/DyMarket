@@ -60,9 +60,15 @@ public final class BaltopCommand implements CommandExecutor, TabCompleter {
                 lines.add(plugin.messages().get(sender, "baltop.line", Commands.values("{rank}", String.valueOf(i + 1),
                         "{player}", name, "{balance}", CurrencyFormat.format(shown, entry.balance()))));
             }
+            if (plugin.getConfig().getBoolean("baltop.show-total", true))
+                lines.add(plugin.messages().get(sender, "baltop.total", Commands.values("{total}",
+                        CurrencyFormat.format(shown, plugin.baltop().total(shown.id())), "{currency}", shown.plural())));
             if (sender instanceof Player player) {
                 long own = plugin.economy().cachedBalance(player.getUniqueId(), shown);
-                if (own >= 0) lines.add(plugin.messages().get(sender, "baltop.own", Commands.values("{balance}", CurrencyFormat.format(shown, own))));
+                int rank = 0;
+                for (int i = 0; i < entries.size() && rank == 0; i++) if (entries.get(i).id().equals(player.getUniqueId())) rank = i + 1;
+                if (own >= 0) lines.add(plugin.messages().get(sender, rank > 0 ? "baltop.own-rank" : "baltop.own",
+                        Commands.values("{balance}", CurrencyFormat.format(shown, own), "{rank}", String.valueOf(rank))));
             }
             if (page < pages) lines.add(plugin.messages().get(sender, "baltop.next", Commands.values("{command}",
                     "/" + label + " " + shown.id() + " " + (page + 1))));

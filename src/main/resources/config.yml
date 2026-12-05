@@ -51,6 +51,12 @@ pay:
   enabled: true
   min-amount: 0.01
   confirm-above: 0         # 0 = never ask
+  # Players may turn payments to them off and on with /pay toggle (dymarket.pay.toggle). Also covers /credits send.
+  allow-toggle: true
+
+# /dymarket history [page]: players see their own transactions (dymarket.history).
+history:
+  enabled: true
 
 security:
   rate-limit:
@@ -78,6 +84,8 @@ cooldowns:
 baltop:
   page-size: 10
   refresh-seconds: 60
+  # Show every balance of the currency added up under /baltop.
+  show-total: true
   # Players with this permission are left out of /baltop.
   exclude-permission: dymarket.baltop.hidden
 
@@ -94,9 +102,20 @@ auction:
   blacklist: [BEDROCK, BARRIER, COMMAND_BLOCK, STRUCTURE_BLOCK, DEBUG_STICK, KNOWLEDGE_BOOK]
   block-items-with-lore-containing: []
   broadcast-sales: false
+  # Paid by the seller when an item is put up for sale, in the listing's currency; it is not paid back.
+  # 0 and 0 = no fee. dymarket.bypass.fee pays none.
+  listing-fee:
+    flat: 0                # a fixed amount per listing
+    percent: 0             # a share of the price (0-100)
+  # /ah prices [currency]: lowest, average and highest price of the item in your hand from recent sales.
+  price-history:
+    enabled: true
+    days: 30
   gui:
     rows: 6
     sort: newest           # newest | price-asc | price-desc
+    # A button that shows one kind of item at a time (blocks, tools, combat, food, potions, books, redstone, other).
+    categories: true
 
 estate:
   # Needs DyClaim 1.3.1 or newer; without it the estate module turns itself off.

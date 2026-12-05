@@ -45,7 +45,7 @@ class ResourcesTest {
     @Test void everyMessageTheCodeSendsExists() throws Exception {
         YamlConfiguration english = resource("messages_en.yml");
         YamlConfiguration config = resource("config.yml");
-        Pattern used = Pattern.compile("\"((?:general|economy|economy-help|balance|pay|baltop|credits|admin|help|alerts|updates|value|auction|auction-gui|estate|estate-gui)\\.[a-z.-]+)\"");
+        Pattern used = Pattern.compile("\"((?:general|economy|economy-help|balance|pay|baltop|credits|admin|help|history|alerts|updates|value|auction|auction-gui|estate|estate-gui)\\.[a-z.-]+)\"");
         Set<String> missing = new TreeSet<>();
         try (Stream<Path> files = Files.walk(Path.of("src/main/java"))) {
             for (Path file : files.filter(path -> path.toString().endsWith(".java")).toList()) {
@@ -152,5 +152,17 @@ class ResourcesTest {
         assertEquals(2, user.getInt("currencies.money.decimals"));
         assertFalse(user.contains("currencies.credits"), "a removed currency stays removed");
         assertFalse(DyMarket.copyMissing(defaults, user, null), "nothing left to add");
+    }
+
+    @Test void historyKindsAndCategoriesExistInEveryLanguage() {
+        for (Language language : Language.values()) {
+            YamlConfiguration messages = resource(language.fileName());
+            for (dev.dymarket.economy.TransactionKind kind : dev.dymarket.economy.TransactionKind.values()) {
+                String key = "history.kind." + dev.dymarket.command.DyMarketCommand.kindKey(kind);
+                assertTrue(messages.isString(key), language.fileName() + " " + key);
+            }
+            for (dev.dymarket.auction.Category category : dev.dymarket.auction.Category.values())
+                assertTrue(messages.isString("auction-gui.category-" + category.key()), language.fileName() + " " + category);
+        }
     }
 }

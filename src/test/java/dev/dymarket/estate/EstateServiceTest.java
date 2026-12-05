@@ -535,4 +535,24 @@ class EstateServiceTest {
         service.claimLost(WORLD, 1, 0, owner);
         assertEquals(EstateListing.Status.CANCELLED, store.listings.get(listed.listing().id()));
     }
+
+    // ---- 1.2.0 ------------------------------------------------------------------------------------------
+
+    @Test void nextPaidUntilKeepsRhythmOrRestartsAfterDowntime() {
+        assertEquals(1_700L, EstateService.nextPaidUntil(1_000L, 700L, 1_200L), "inside the period: keep rhythm");
+        assertEquals(5_700L, EstateService.nextPaidUntil(1_000L, 700L, 5_000L), "long downtime: new period starts now");
+        assertEquals(1_000L + 700L + 700L, EstateService.nextPaidUntil(1_000L, 700L, 1_700L), "exactly at the end: restart now");
+    }
+
+    @Test void renewalAfterLongDowntimeChargesOnce() {
+        long start = clock.get();
+        Lease lease = rentedOut(1, 100_00, 7);
+        long before = bank.balance(buyer);
+        clock.set(start + 40 * DAY);
+        service.check();
+        service.check();
+        assertEquals(Lease.Status.ACTIVE, lease.status());
+        assertEquals(before - 100_00L, bank.balance(buyer), "only one period charged");
+        assertEquals(start + 47 * DAY, lease.paidUntil(), "the new period starts at the renewal");
+    }
 }

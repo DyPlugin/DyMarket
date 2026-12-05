@@ -29,12 +29,20 @@ abstract class AuctionWindow extends GuiHolder {
         return module.plugin().messages().get(viewer, key, values);
     }
 
-    /** A message list with placeholders filled in; the values are inserted after colouring, so they stay as typed. */
+    /**
+     * A message list with placeholders filled in; the values are inserted after colouring, so they stay as typed.
+     * A line with a placeholder whose value is null is left out (such as the price per item of a single item).
+     */
     protected List<String> lines(String key, Map<String, String> values) {
         List<String> out = new ArrayList<>();
+        lines:
         for (String line : module.plugin().messages().getList(viewer, key)) {
             String filled = line;
-            for (Map.Entry<String, String> entry : values.entrySet()) filled = filled.replace(entry.getKey(), entry.getValue());
+            for (Map.Entry<String, String> entry : values.entrySet()) {
+                if (!filled.contains(entry.getKey())) continue;
+                if (entry.getValue() == null) continue lines;
+                filled = filled.replace(entry.getKey(), entry.getValue());
+            }
             out.add(filled);
         }
         return out;
@@ -49,8 +57,16 @@ abstract class AuctionWindow extends GuiHolder {
     protected ItemStack listingItem(Listing listing, String loreKey) {
         ItemStack icon = module.icon(listing);
         if (icon == null) icon = new ItemStack(Material.BARRIER);
-        Map<String, String> values = module.service().values(listing, module.plugin().currencies().get(listing.currency()));
+        return decorate(icon, null, lines(loreKey, listingValues(listing)), true);
+    }
+
+    /** The listing's placeholders plus {time} left and {each}, the price per item (null for a single item). */
+    protected Map<String, String> listingValues(Listing listing) {
+        dev.dymarket.economy.Currency currency = module.plugin().currencies().get(listing.currency());
+        Map<String, String> values = module.service().values(listing, currency);
         values.put("{time}", module.remaining(viewer, listing.expires() - module.service().now()));
-        return decorate(icon, null, lines(loreKey, values), true);
+        values.put("{each}", listing.amount() > 1 && currency != null
+                ? dev.dymarket.economy.CurrencyFormat.format(currency, listing.price() / listing.amount()) : null);
+        return values;
     }
 }

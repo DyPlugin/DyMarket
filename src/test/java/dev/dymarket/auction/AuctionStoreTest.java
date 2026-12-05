@@ -119,4 +119,23 @@ class AuctionStoreTest {
         store.insert(listing("aaa", 10));
         assertEquals(500, store.loadActive().get(0).taxBasisPoints());
     }
+
+    @Test void markSoldKeepsTheMaterialAndSalesReadsThemNewestFirst() throws Exception {
+        store.insert(listing("a", 10));
+        store.insert(listing("b", 20));
+        store.insert(listing("c", 30));
+        store.insert(listing("d", 40));
+        assertTrue(store.markSold("a", buyer, "DIAMOND", 100));
+        assertTrue(store.markSold("b", buyer, "DIAMOND", 300));
+        assertTrue(store.markSold("c", buyer, "STONE", 200));
+        assertFalse(store.markSold("a", buyer, "DIAMOND", 400), "only an active listing can be sold");
+        List<AuctionService.Sale> sales = store.sales("DIAMOND", "money", 0, 10);
+        assertEquals(2, sales.size());
+        assertEquals(new AuctionService.Sale(12_345, 16), sales.get(0));
+        assertEquals(1, store.sales("DIAMOND", "money", 200, 10).size(), "older sales are left out");
+        assertEquals(1, store.sales("DIAMOND", "money", 0, 1).size(), "limit");
+        assertTrue(store.sales("DIAMOND", "credits", 0, 10).isEmpty(), "other currency");
+        assertTrue(store.sales("GOLD_INGOT", "money", 0, 10).isEmpty());
+        assertEquals(List.of("d"), store.loadActive().stream().map(Listing::id).toList());
+    }
 }

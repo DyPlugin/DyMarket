@@ -26,6 +26,8 @@ public final class Listing {
     private volatile String material = "";
     private volatile String itemName = "";
     private volatile String search = "";
+    /** The window category ({@link Category}), filled with the display data. */
+    private volatile Category category = Category.OTHER;
     /** The decoded item, cached for the GUI (an ItemStack on the server; never shared without cloning). */
     private volatile Object icon;
 
@@ -65,6 +67,8 @@ public final class Listing {
     public String material() { return material; }
     public String itemName() { return itemName.isEmpty() ? material : itemName; }
     public String search() { return search; }
+    public Category category() { return category; }
+    public void category(Category category) { this.category = category == null ? Category.OTHER : category; }
     public Object icon() { return icon; }
 
     /** The tax for a sale at this listing's price, rounded down. */

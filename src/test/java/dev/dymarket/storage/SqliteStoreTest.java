@@ -51,7 +51,7 @@ class SqliteStoreTest {
                 "estate_leases", "players", "meta")), tables.toString());
         store.close();
         open();
-        assertEquals(1, store.schemaVersion(), "opening again keeps the schema");
+        assertEquals(SqliteStore.SCHEMA, store.schemaVersion(), "opening again keeps the schema");
     }
 
     @Test void aNewerSchemaIsRefused() throws Exception {
@@ -141,5 +141,68 @@ class SqliteStoreTest {
         assertEquals(7, backups.list().length);
         assertFalse(new File(backups, "data-2026-01-01.db").exists());
         assertTrue(new File(backups, "data-2026-01-09.db").exists());
+    }
+
+    // ---- 1.2.0 ------------------------------------------------------------------------------------------
+
+    @Test void migratesASchemaOneDatabaseAndKeepsItsRows() throws Exception {
+        File file = new File(folder, "data.db");
+        try (java.sql.Connection connection = java.sql.DriverManager.getConnection("jdbc:sqlite:" + file.getAbsolutePath());
+             Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)");
+            statement.execute("INSERT INTO meta VALUES('schema', '1')");
+            statement.execute("CREATE TABLE players(uuid TEXT PRIMARY KEY, name TEXT, language TEXT, last_seen INTEGER)");
+            statement.execute("INSERT INTO players VALUES('" + alice + "', 'Alice', 'tr', 1234)");
+            statement.execute("CREATE TABLE auction_listings(id TEXT PRIMARY KEY, seller TEXT, seller_name TEXT, item BLOB,"
+                    + " amount INTEGER, price INTEGER, currency TEXT, created INTEGER, expires INTEGER, status TEXT, buyer TEXT, tax INTEGER DEFAULT 0)");
+            statement.execute("INSERT INTO auction_listings(id, seller, status, price) VALUES('7', '" + bob + "', 'SOLD', 500)");
+        }
+        open();
+        assertEquals(2, store.schemaVersion());
+        SqliteStore.PlayerRow row = store.player(alice);
+        assertEquals("Alice", row.name());
+        assertEquals("tr", row.language());
+        assertFalse(row.payBlocked(), "old rows take payments");
+        try (Statement statement = store.connection().createStatement();
+             ResultSet result = statement.executeQuery("SELECT price, sold, material FROM auction_listings WHERE id = '7'")) {
+            assertTrue(result.next());
+            assertEquals(500, result.getLong(1));
+            assertEquals(0, result.getLong(2));
+            assertNull(result.getString(3));
+        }
+        store.close();
+        open();
+        assertEquals(2, store.schemaVersion(), "a second start does not add the columns again");
+    }
+
+    @Test void payBlockedRoundTrip() throws Exception {
+        open();
+        store.upsertPlayer(alice, "Alice", 1000L);
+        assertFalse(store.player(alice).payBlocked());
+        store.setPayBlocked(alice, true);
+        assertTrue(store.player(alice).payBlocked());
+        assertEquals("Alice", store.player(alice).name(), "the name stays");
+        store.setPayBlocked(alice, false);
+        assertFalse(store.player(alice).payBlocked());
+        store.setPayBlocked(bob, true);
+        assertTrue(store.player(bob).payBlocked(), "works before the player was ever stored");
+    }
+
+    @Test void totalAddsPositiveBalancesOfOneCurrency() throws Exception {
+        open();
+        assertEquals(0, store.total("money"));
+        store.save(List.of(new EconomyStore.AccountSnapshot(alice, "Alice", Map.of("money", 9500L, "credits", 3L)),
+                new EconomyStore.AccountSnapshot(bob, "Bob", Map.of("money", 500L))), List.of(), Map.of());
+        assertEquals(10_000L, store.total("money"));
+        assertEquals(3L, store.total("credits"));
+    }
+
+    @Test void aBatchWithAStoredTransactionStillSavesTheRest() throws Exception {
+        open();
+        store.save(List.of(), List.of(transaction("t1", null)), Map.of());
+        store.save(List.of(), List.of(transaction("t1", null), transaction("t2", null)), Map.of());
+        assertNotNull(store.transaction("t1"));
+        assertNotNull(store.transaction("t2"));
+        assertEquals(2, store.transactionCount(alice));
     }
 }

@@ -98,4 +98,23 @@ class ConfigValidatorTest {
         config.set("auction.max-listings", 0);
         assertDoesNotThrow(() -> ConfigValidator.validate(config));
     }
+
+    @Test void featuresAddedIn120() {
+        rejected("auction.listing-fee.flat", -1);
+        rejected("auction.listing-fee.percent", 101);
+        rejected("auction.listing-fee.percent", -0.5);
+        rejected("auction.listing-fee", "5");
+        rejected("auction.price-history.days", 0);
+        rejected("auction.price-history.days", 4000);
+        rejected("auction.price-history", true);
+        rejected("auction.gui.categories", "yes");
+        rejected("pay.allow-toggle", "yes");
+        rejected("baltop.show-total", 1);
+        rejected("history.enabled", "no");
+        YamlConfiguration config = config();
+        config.set("auction.listing-fee.flat", 2.5);
+        config.set("auction.listing-fee.percent", 100);
+        config.set("auction.price-history.days", 3650);
+        assertDoesNotThrow(() -> ConfigValidator.validate(config));
+    }
 }

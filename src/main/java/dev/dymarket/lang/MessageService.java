@@ -32,6 +32,7 @@ public class MessageService {
     private final Map<UUID, String> playerLanguages = new ConcurrentHashMap<>();
     private final Consumer<Map.Entry<UUID, String>> saver;
     private volatile String defaultSetting = "auto";
+    private final Map<String, List<String>> lists = new ConcurrentHashMap<>();
 
     public MessageService(Plugin plugin, Consumer<Map.Entry<UUID, String>> saver) {
         this.plugin = plugin;
@@ -49,6 +50,7 @@ public class MessageService {
         }
         messages = loaded;
         bundledMessages = bundled;
+        lists.clear();
     }
 
     /** Remembers a stored choice loaded at login; null or blank forgets it. */
@@ -117,6 +119,11 @@ public class MessageService {
 
     public List<String> getList(CommandSender sender, String path) {
         Language language = language(sender);
+        // Window lore asks for the same lists on every redraw; they only change on reload.
+        return lists.computeIfAbsent(language.name() + ':' + path, key -> loadList(language, path));
+    }
+
+    private List<String> loadList(Language language, String path) {
         List<String> list = messages.getOrDefault(language, messages.get(Language.EN)).getStringList(path);
         if (list.isEmpty()) list = bundledMessages.getOrDefault(language, bundledMessages.get(Language.EN)).getStringList(path);
         if (list.isEmpty()) list = messages.get(Language.EN).getStringList(path);

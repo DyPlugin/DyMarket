@@ -61,7 +61,7 @@ public class DyMarket extends JavaPlugin {
     /** Accounts kept in memory before idle offline ones are dropped. */
     public static final int CACHE_SIZE = 10_000;
     /** Releases whose stock message texts are bundled, so texts nobody edited follow the current wording. */
-    static final List<String> LEGACY_VERSIONS = List.of("1.0.0-BETA", "1.1.0-test");
+    static final List<String> LEGACY_VERSIONS = List.of("1.0.0-BETA", "1.1.0-test", "1.1.0-BETA");
 
     private static DyMarket instance;
 
@@ -92,6 +92,8 @@ public class DyMarket extends JavaPlugin {
     private final Map<String, AdminSubcommand> adminCommands = new ConcurrentHashMap<>();
     private final Map<String, Function<OfflinePlayer, String>> modulePlaceholders = new ConcurrentHashMap<>();
     private final List<BiConsumer<UUID, UUID>> mergeListeners = new CopyOnWriteArrayList<>();
+    /** Online players who turned payments to them off (/pay toggle); offline ones are read from storage. */
+    private final Set<UUID> payBlocked = ConcurrentHashMap.newKeySet();
 
     @Override
     public void onEnable() {
@@ -439,6 +441,7 @@ public class DyMarket extends JavaPlugin {
     public dev.dymarket.gui.ChatPrompt prompts() { return prompts; }
     public MessageService messages() { return messages; }
     public BaltopService baltop() { return baltop; }
+    public Set<UUID> payBlocked() { return payBlocked; }
     public AlertService alerts() { return alerts; }
     public DyDiscordHook discord() { return discord; }
 

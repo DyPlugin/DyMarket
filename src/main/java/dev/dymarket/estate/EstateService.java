@@ -828,16 +828,25 @@ public final class EstateService {
             return false;
         }
         long until;
+        boolean evictedMeanwhile;
         synchronized (lease) {
-            if (!lease.open()) {
-                // Ended while being charged (the tenant left at that moment): the owner's share and the tax go back.
+            evictedMeanwhile = lease.open() && lease.evicted();
+            if (!lease.open() || evictedMeanwhile) {
+                // Ended or evicted while being charged (the tenant left, or the owner chose to end it at that moment):
+                // the owner's share and the tax go back, and no new period starts.
                 bank.refundFromOwner(lease.owner(), lease.tenant(), currency, net, note + " refund");
                 if (tax > 0) bank.refund(lease.tenant(), currency, tax, note + " refund");
-                return true;
+                if (!evictedMeanwhile) return true;
+                until = 0;
+            } else {
+                until = nextPaidUntil(lease.paidUntil(), lease.periodMillis(), clock.getAsLong());
+                lease.paidUntil(until);
+                lease.status(Lease.Status.ACTIVE);
             }
-            until = lease.paidUntil() + lease.periodMillis();
-            lease.paidUntil(until);
-            lease.status(Lease.Status.ACTIVE);
+        }
+        if (evictedMeanwhile) {
+            finish(lease, EndReason.EVICTED, 0);
+            return true;
         }
         persist(lease);
         long trustUntil = until + settings.graceMillis();
@@ -855,6 +864,16 @@ public final class EstateService {
         platform.notify(tenant, "estate.renewed", values, true);
         platform.notify(owner, "estate.rent-received", values, true);
         return true;
+    }
+
+    /**
+     * The end of the next paid period. It continues from the old end, so a tenant who paid late in grace pays for
+     * the time they used; but when that end would already be past (the server was off for longer than a period),
+     * the new period starts now, so the tenant is never charged again and again for days nobody could use.
+     */
+    static long nextPaidUntil(long paidUntil, long period, long now) {
+        long until = paidUntil + period;
+        return until > now ? until : now + period;
     }
 
     /**

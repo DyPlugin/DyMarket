@@ -41,6 +41,16 @@ class AuctionServiceTest {
         long nextId = 1;
         final Map<String, Long> prices = new HashMap<>();
         boolean failInsert, failCollect, failPrice;
+        final Map<String, String> soldMaterial = new HashMap<>();
+        final List<AuctionService.Sale> sales = new ArrayList<>();
+
+        @Override public boolean markSold(String id, UUID buyer, String material, long time) {
+            if (!transition(id, ListingStatus.ACTIVE, ListingStatus.SOLD, buyer)) return false;
+            soldMaterial.put(id, material);
+            return true;
+        }
+
+        @Override public List<AuctionService.Sale> sales(String material, String currency, long since, int limit) { return sales; }
 
         @Override public List<Listing> loadActive() { return List.of(); }
 
@@ -460,5 +470,70 @@ class AuctionServiceTest {
         listing.describe("OAK_LOG", "Oak Log", "oak log");
         assertEquals("Oak Log x3", AuctionService.label(listing));
         assertEquals("$9.99", service.values(listing, MONEY).get("{amount}"));
+    }
+
+    // ---- 1.2.0 ------------------------------------------------------------------------------------------
+
+    private AuctionService.SellRequest feeRequest(String material, long price, long fee) {
+        return new AuctionService.SellRequest(seller, "Seller", "money", price, 1, 1, material, List.of(), -1, 500, null, () -> {
+            taken.incrementAndGet();
+            return material.getBytes();
+        }, fee);
+    }
+
+    @Test void aListingFeeIsTakenFromTheSeller() {
+        bank.balances.put(seller, 1_000L);
+        Outcome outcome = run(done -> service.list(feeRequest("DIAMOND", 5_000, 250), done));
+        assertEquals(Result.OK, outcome.result());
+        assertEquals(750L, bank.balance(seller));
+        assertEquals(250L, bank.taxSink, "the whole fee leaves the economy");
+        assertEquals(1, service.activeCount());
+    }
+
+    @Test void aFeeThatCannotBePaidGivesTheItemBack() {
+        bank.balances.put(seller, 100L);
+        Outcome outcome = run(done -> service.list(feeRequest("DIAMOND", 5_000, 250), done));
+        assertEquals(Result.FEE_FAILED, outcome.result());
+        assertNotNull(outcome.payment());
+        assertEquals(List.of("DIAMOND"), platform.inventory(seller));
+        assertEquals(100L, bank.balance(seller), "nothing taken");
+        assertEquals(0, service.activeCount());
+        assertEquals(0, service.count(seller), "the pending slot is released");
+    }
+
+    @Test void aStorageFailureRefundsTheFee() {
+        bank.balances.put(seller, 1_000L);
+        store.failInsert = true;
+        Outcome outcome = run(done -> service.list(feeRequest("DIAMOND", 5_000, 250), done));
+        assertEquals(Result.STORAGE_ERROR, outcome.result());
+        assertEquals(1_000L, bank.balance(seller), "fee refunded");
+        assertEquals(List.of("DIAMOND"), platform.inventory(seller));
+    }
+
+    @Test void aChangedPriceRefusesThePurchaseWithoutCharging() {
+        Listing listing = list("DIAMOND", 1_000);
+        Outcome outcome = run(done -> service.buy(listing.id(), buyer, "Buyer", false, 900, done));
+        assertEquals(Result.PRICE_CHANGED, outcome.result());
+        assertEquals(100_000L, bank.balance(buyer));
+        assertEquals(ListingStatus.ACTIVE, store.status.get(listing.id()));
+        assertEquals(Result.OK, run(done -> service.buy(listing.id(), buyer, "Buyer", false, 1_000, done)).result());
+        assertEquals(99_000L, bank.balance(buyer));
+        assertEquals("DIAMOND", store.soldMaterial.get(listing.id()), "the material is kept for the price history");
+    }
+
+    @Test void priceStatsArePerSingleItem() {
+        assertSame(AuctionService.PriceStats.NONE, AuctionService.stats(List.of()));
+        AuctionService.PriceStats stats = AuctionService.stats(List.of(new AuctionService.Sale(1_000, 10), new AuctionService.Sale(300, 1),
+                new AuctionService.Sale(50, 0)));
+        assertEquals(3, stats.sales());
+        assertEquals(12, stats.items(), "an amount of 0 counts as one item");
+        assertEquals(50, stats.low());
+        assertEquals(300, stats.high());
+        assertEquals(1_350 / 12, stats.average(), "weighted by item count");
+
+        store.sales.add(new AuctionService.Sale(400, 2));
+        AtomicReference<AuctionService.PriceStats> read = new AtomicReference<>();
+        service.priceStats("DIAMOND", MONEY, 30, read::set);
+        assertEquals(new AuctionService.PriceStats(1, 2, 200, 200, 200), read.get());
     }
 }

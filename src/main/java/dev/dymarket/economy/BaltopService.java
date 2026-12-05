@@ -19,7 +19,7 @@ import java.util.logging.Logger;
 public final class BaltopService {
     public static final int SIZE = 500;
 
-    private record Snapshot(List<SqliteStore.TopEntry> entries, long taken) { }
+    private record Snapshot(List<SqliteStore.TopEntry> entries, long total, long taken) { }
 
     private final EconomyService economy;
     private final SqliteStore store;
@@ -75,13 +75,20 @@ public final class BaltopService {
     private Snapshot refresh(String currency) {
         try {
             economy.flush();
-            Snapshot snapshot = new Snapshot(io.call(() -> store.top(currency, SIZE, Set.copyOf(hidden))), System.currentTimeMillis());
+            Set<UUID> skip = Set.copyOf(hidden);
+            Snapshot snapshot = io.call(() -> new Snapshot(store.top(currency, SIZE, skip), store.total(currency), System.currentTimeMillis()));
             snapshots.put(currency, snapshot);
             return snapshot;
         } catch (Exception failure) {
             logger.warning("Could not read the top balances: " + failure.getMessage());
             return snapshots.get(currency);
         }
+    }
+
+    /** Every balance of the currency added up, as of the last refresh; 0 before the first one. */
+    public long total(String currency) {
+        Snapshot snapshot = snapshots.get(currency);
+        return snapshot == null ? 0 : snapshot.total();
     }
 
     public void clear() {

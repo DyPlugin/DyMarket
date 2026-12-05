@@ -32,9 +32,15 @@ public abstract class EstateWindow extends GuiHolder {
     /** A message list with placeholders filled in; the values are inserted after colouring, so they stay as typed. */
     protected List<String> lines(String key, Map<String, String> values) {
         List<String> out = new ArrayList<>();
+        lines:
         for (String line : module.plugin().messages().getList(viewer, key)) {
             String filled = line;
-            for (Map.Entry<String, String> entry : values.entrySet()) filled = filled.replace(entry.getKey(), entry.getValue());
+            for (Map.Entry<String, String> entry : values.entrySet()) {
+                if (!filled.contains(entry.getKey())) continue;
+                // A null value leaves the whole line out (such as the price per chunk of a single chunk).
+                if (entry.getValue() == null) continue lines;
+                filled = filled.replace(entry.getKey(), entry.getValue());
+            }
             out.add(filled);
         }
         return out;

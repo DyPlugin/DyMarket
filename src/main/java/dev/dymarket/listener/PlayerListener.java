@@ -37,6 +37,8 @@ public final class PlayerListener implements Listener {
             plugin.economy().ensure(id, name);
             SqliteStore.PlayerRow row = plugin.io().call(() -> plugin.store().player(id));
             plugin.messages().cachePlayerLanguage(id, row == null ? null : row.language());
+            if (row != null && row.payBlocked()) plugin.payBlocked().add(id);
+            else plugin.payBlocked().remove(id);
         } catch (Exception failure) {
             plugin.getLogger().warning("Could not preload the account of " + name + ": " + failure.getMessage());
         }
@@ -72,6 +74,7 @@ public final class PlayerListener implements Listener {
         plugin.rateLimiter().forget(id);
         plugin.cooldowns().prune(Commands.longestCooldownMillis(plugin));
         plugin.messages().forget(id);
+        plugin.payBlocked().remove(id);
         plugin.io().execute(() -> {
             try {
                 plugin.store().upsertPlayer(id, name, System.currentTimeMillis());

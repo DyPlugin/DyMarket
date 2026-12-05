@@ -62,4 +62,12 @@ class CommandWordsTest {
         assertEquals("steve", CommandWords.canonical("Steve"), "names are only folded");
         assertEquals(java.util.List.of("sat", "liste"), CommandWords.choices(true, "sell", "list"));
     }
+
+    @Test void wordsAddedIn120() {
+        assertEquals("prices", CommandWords.canonical("fiyatlar"));
+        assertEquals("toggle", CommandWords.canonical("değiştir"));
+        assertEquals("history", CommandWords.canonical("geçmiş"));
+        assertEquals("history", CommandWords.canonical("history"), "history is its own word, not the admin log");
+        assertEquals("geçmiş", CommandWords.display("history", true));
+    }
 }

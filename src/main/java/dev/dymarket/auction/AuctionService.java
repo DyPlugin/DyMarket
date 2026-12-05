@@ -34,10 +34,10 @@ public final class AuctionService {
     public enum Result {
         OK, CURRENCY_NOT_ALLOWED, UNKNOWN_CURRENCY, PRICE_TOO_LOW, PRICE_TOO_HIGH, EMPTY_HAND, INVALID_AMOUNT, BLACKLISTED,
         LORE_BLOCKED, LIMIT_REACHED, CANCELLED, STORAGE_ERROR, NOT_FOUND, NOT_AVAILABLE, OWN_LISTING, NOT_OWNER,
-        RATE_LIMITED, PAYMENT_FAILED, EMPTY, INVENTORY_FULL
+        RATE_LIMITED, PAYMENT_FAILED, EMPTY, INVENTORY_FULL, PRICE_CHANGED, FEE_FAILED
     }
 
-    /** What happened; {@code payment} is set for {@code PAYMENT_FAILED}, the counts for the collection box and purge. */
+    /** What happened; {@code payment} is set for {@code PAYMENT_FAILED} and {@code FEE_FAILED}, the counts for the collection box and purge. */
     public record Outcome(Result result, Listing listing, TransactionResult payment, int count, int remaining) {
         public static Outcome of(Result result) {
             return new Outcome(result, null, null, 0, 0);
@@ -64,6 +64,19 @@ public final class AuctionService {
         /** In one database transaction: ACTIVE to {@code to}, and the item into {@code owner}'s collection box. */
         boolean transitionToCollect(String id, ListingStatus to, UUID owner, String reason, long timestamp) throws Exception;
 
+        /**
+         * ACTIVE to SOLD with the buyer, also keeping the material and the sale time for {@code /ah prices}.
+         * Stores without that history just change the status.
+         */
+        default boolean markSold(String id, UUID buyer, String material, long time) throws Exception {
+            return transition(id, ListingStatus.ACTIVE, ListingStatus.SOLD, buyer);
+        }
+
+        /** Recent sales of a material in a currency since {@code since}, newest first, at most {@code limit}. */
+        default List<Sale> sales(String material, String currency, long since, int limit) throws Exception {
+            return List.of();
+        }
+
         /** Sets a new price only while the listing is still active; false when it is not. */
         boolean updatePrice(String id, long price) throws Exception;
 
@@ -88,7 +101,20 @@ public final class AuctionService {
         TransactionResult credit(UUID seller, Currency currency, long amount, String note);
 
         TransactionResult refund(UUID buyer, Currency currency, long amount, String note);
+
+        /** Takes the listing fee from the seller; all of it leaves the economy. */
+        default TransactionResult fee(UUID seller, Currency currency, long amount, String note) {
+            return charge(seller, currency, amount, amount, note);
+        }
     }
+
+    /** Sales of one kind of item: how many, and the price per single item (lowest, average, highest) in minor units. */
+    public record PriceStats(int sales, int items, long low, long average, long high) {
+        public static final PriceStats NONE = new PriceStats(0, 0, 0, 0, 0);
+    }
+
+    /** A sold listing for {@link #stats}: its price and how many items it held. */
+    public record Sale(long price, int amount) { }
 
     /** Everything that needs the server: threads, inventories, messages and API events. */
     public interface Platform {
@@ -137,7 +163,12 @@ public final class AuctionService {
      */
     public record SellRequest(UUID seller, String sellerName, String currency, long price, int amount, int handAmount,
                               String material, List<String> lore, int limit, int taxBasisPoints, Object preview,
-                              Supplier<byte[]> take) {
+                              Supplier<byte[]> take, long fee) {
+        /** A request without a listing fee. */
+        public SellRequest(UUID seller, String sellerName, String currency, long price, int amount, int handAmount, String material,
+                           List<String> lore, int limit, int taxBasisPoints, Object preview, Supplier<byte[]> take) {
+            this(seller, sellerName, currency, price, amount, handAmount, material, lore, limit, taxBasisPoints, preview, take, 0);
+        }
     }
 
     private final java.util.concurrent.atomic.AtomicLong lastId = new java.util.concurrent.atomic.AtomicLong();
@@ -256,7 +287,19 @@ public final class AuctionService {
         platform.describe(listing);
         AtomicInteger waiting = pending.computeIfAbsent(request.seller(), id -> new AtomicInteger());
         waiting.incrementAndGet();
+        Currency currency = currencies.get().get(request.currency());
         platform.io(() -> {
+            String feeNote = "auction fee " + listing.id();
+            if (request.fee() > 0) {
+                TransactionResult paid = bank.fee(request.seller(), currency, request.fee(), feeNote);
+                if (paid == null || !paid.success()) {
+                    waiting.decrementAndGet();
+                    listing.status(ListingStatus.CANCELLED);
+                    giveBack(request.seller(), item, listing);
+                    done.accept(new Outcome(Result.FEE_FAILED, listing, paid, 0, 0));
+                    return;
+                }
+            }
             try {
                 storage.insert(listing);
                 listings.put(listing.id(), listing);
@@ -266,11 +309,17 @@ public final class AuctionService {
                 waiting.decrementAndGet();
                 logger.log(Level.WARNING, "Could not store auction listing " + listing.id() + "; the item goes back to " + listing.sellerName(), failure);
                 listing.status(ListingStatus.CANCELLED);
-                platform.onPlayer(request.seller(), () -> platform.giveOrDrop(request.seller(), item),
-                        () -> platform.io(() -> toCollect(request.seller(), item, CollectEntry.CANCELLED, listing)));
+                if (request.fee() > 0) bank.refund(request.seller(), currency, request.fee(), feeNote + " refund");
+                giveBack(request.seller(), item, listing);
                 done.accept(Outcome.of(Result.STORAGE_ERROR, listing));
             }
         });
+    }
+
+    /** The item of a listing that never went on sale goes back to the seller's hand, or the collection box. */
+    private void giveBack(UUID seller, byte[] item, Listing listing) {
+        platform.onPlayer(seller, () -> platform.giveOrDrop(seller, item),
+                () -> platform.io(() -> toCollect(seller, item, CollectEntry.CANCELLED, listing)));
     }
 
     // ---- buying -----------------------------------------------------------------------------------------------
@@ -281,6 +330,15 @@ public final class AuctionService {
      * active again. The item is handed over on the buyer's thread, or goes to the buyer's collection box.
      */
     public void buy(String id, UUID buyer, String buyerName, boolean bypassRateLimit, Consumer<Outcome> done) {
+        buy(id, buyer, buyerName, bypassRateLimit, -1, done);
+    }
+
+    /**
+     * Buys a listing only at the price the buyer saw ({@code expectedPrice}, minor units; below zero accepts any):
+     * when staff changed the price after the buyer looked, the purchase is refused with {@code PRICE_CHANGED} and
+     * nothing is charged.
+     */
+    public void buy(String id, UUID buyer, String buyerName, boolean bypassRateLimit, long expectedPrice, Consumer<Outcome> done) {
         Listing listing = get(id);
         if (listing == null) {
             done.accept(Outcome.of(Result.NOT_FOUND));
@@ -312,6 +370,10 @@ public final class AuctionService {
                 done.accept(Outcome.of(Result.NOT_AVAILABLE, listing));
                 return;
             }
+            if (expectedPrice >= 0 && listing.price() != expectedPrice) {
+                done.accept(Outcome.of(Result.PRICE_CHANGED, listing));
+                return;
+            }
             listing.status(ListingStatus.SOLD);
             listing.buyer(buyer);
             listings.remove(listing.id(), listing);
@@ -321,7 +383,7 @@ public final class AuctionService {
 
     private void settle(Listing listing, UUID buyer, String buyerName, Currency currency, Consumer<Outcome> done) {
         try {
-            if (!storage.transition(listing.id(), ListingStatus.ACTIVE, ListingStatus.SOLD, buyer)) {
+            if (!storage.markSold(listing.id(), buyer, listing.material(), clock.getAsLong())) {
                 // Someone else changed it in storage; it is not for sale any more.
                 done.accept(Outcome.of(Result.NOT_AVAILABLE, listing));
                 return;
@@ -660,6 +722,42 @@ public final class AuctionService {
         } catch (Exception failure) {
             logger.log(Level.SEVERE, "Could not put an item back into the collection box of " + entry.owner(), failure);
         }
+    }
+
+    // ---- price history ----------------------------------------------------------------------------------------
+
+    /**
+     * Reads recent sales of a material in a currency on DyMarket-IO and hands the summary to {@code done} there
+     * (null when storage failed). {@code days} limits how far back; at most 200 sales are looked at.
+     */
+    public void priceStats(String material, Currency currency, int days, Consumer<PriceStats> done) {
+        long since = clock.getAsLong() - Math.max(1, days) * 86_400_000L;
+        platform.io(() -> {
+            try {
+                done.accept(stats(storage.sales(material, currency.id(), since, 200)));
+            } catch (Exception failure) {
+                logger.log(Level.WARNING, "Could not read the auction price history", failure);
+                done.accept(null);
+            }
+        });
+    }
+
+    /** Lowest, average and highest price per single item over the given sales (average weighted by item count). */
+    public static PriceStats stats(List<Sale> sales) {
+        if (sales.isEmpty()) return PriceStats.NONE;
+        long low = Long.MAX_VALUE, high = 0;
+        java.math.BigInteger total = java.math.BigInteger.ZERO;
+        long items = 0;
+        for (Sale sale : sales) {
+            int amount = Math.max(1, sale.amount());
+            long each = sale.price() / amount;
+            low = Math.min(low, each);
+            high = Math.max(high, each);
+            total = total.add(java.math.BigInteger.valueOf(sale.price()));
+            items += amount;
+        }
+        long average = total.divide(java.math.BigInteger.valueOf(items)).longValue();
+        return new PriceStats(sales.size(), (int) Math.min(Integer.MAX_VALUE, items), low, average, high);
     }
 
     // ---- merge ------------------------------------------------------------------------------------------------

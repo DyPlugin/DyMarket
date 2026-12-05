@@ -111,6 +111,22 @@ public final class Commands {
         return null;
     }
 
+    /**
+     * True when the player turned payments off with /pay toggle (and the server allows that). Online players are
+     * answered from memory; offline players are read from storage, so call it on the DyMarket-IO thread.
+     */
+    public static boolean refusesPayments(DyMarket plugin, UUID target) {
+        if (!plugin.getConfig().getBoolean("pay.allow-toggle", true)) return false;
+        if (Bukkit.getPlayer(target) != null) return plugin.payBlocked().contains(target);
+        try {
+            SqliteStore.PlayerRow row = plugin.io().call(() -> plugin.store().player(target));
+            return row != null && row.payBlocked();
+        } catch (Exception failure) {
+            plugin.getLogger().warning("Could not read a payment setting: " + failure.getMessage());
+            return false;
+        }
+    }
+
     /** Sends a message on the right thread for the receiver (the player's own thread on Folia). */
     public static void reply(DyMarket plugin, CommandSender sender, String key, Map<String, String> values) {
         if (sender instanceof Player player) {

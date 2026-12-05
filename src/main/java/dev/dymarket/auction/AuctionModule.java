@@ -242,6 +242,41 @@ public final class AuctionModule implements AuctionService.Platform {
         return lines;
     }
 
+    @SuppressWarnings("deprecation")
+    static Category category(Material material) {
+        boolean block, edible;
+        try {
+            block = material.isBlock();
+            edible = material.isEdible();
+        } catch (RuntimeException | LinkageError unknown) {
+            block = false;
+            edible = false;
+        }
+        return Category.of(material.name(), block, edible);
+    }
+
+    /** True when the category filter button is shown in the auction window. */
+    public boolean categories() {
+        return plugin.getConfig().getBoolean("auction.gui.categories", true);
+    }
+
+    /**
+     * The listing fee for a price in minor units of {@code currency}: {@code auction.listing-fee.flat} plus
+     * {@code auction.listing-fee.percent} of the price, rounded down. {@code dymarket.bypass.fee} pays none.
+     */
+    public long fee(Player player, Currency currency, long price) {
+        if (player != null && player.hasPermission("dymarket.bypass.fee")) return 0;
+        return fee(currency, price, plugin.getConfig().getDouble("auction.listing-fee.flat", 0),
+                plugin.getConfig().getDouble("auction.listing-fee.percent", 0));
+    }
+
+    static long fee(Currency currency, long price, double flat, double percent) {
+        long fixed = flat > 0 ? currency.toMinor(flat) : 0;
+        long share = percent > 0 ? java.math.BigDecimal.valueOf(price).multiply(java.math.BigDecimal.valueOf(percent))
+                .divide(java.math.BigDecimal.valueOf(100), 0, java.math.RoundingMode.DOWN).longValueExact() : 0;
+        return Math.max(0, fixed + share);
+    }
+
     /** True when the whole stack fits into the player's storage slots. */
     static boolean fits(PlayerInventory inventory, ItemStack item) {
         int room = 0;
@@ -336,6 +371,7 @@ public final class AuctionModule implements AuctionService.Platform {
         String material = item.getType().name();
         String name = name(item);
         listing.describe(material, name, CommandWords.plain(material.replace('_', ' ') + " " + name));
+        listing.category(category(item.getType()));
     }
 
     private static boolean async() {
@@ -436,7 +472,8 @@ public final class AuctionModule implements AuctionService.Platform {
             case RATE_LIMITED -> "general.rate-limited";
             case EMPTY -> "auction.collect-empty";
             case INVENTORY_FULL -> "auction.collect-full";
-            case PAYMENT_FAILED -> null;
+            case PRICE_CHANGED -> "auction.price-changed-buy";
+            case PAYMENT_FAILED, FEE_FAILED -> null;
             default -> "general.storage-error";
         };
         if (key == null) {
@@ -478,15 +515,13 @@ public final class AuctionModule implements AuctionService.Platform {
 
         @Override
         public TransactionResult charge(UUID buyer, Currency currency, long price, long tax, String note) {
-            long balance = economy.balance(buyer, currency);
-            if (balance < price) return TransactionResult.of(TransactionResult.Status.INSUFFICIENT_FUNDS, balance);
-            long share = price - tax;
-            TransactionResult paid = share > 0 ? economy.withdraw(buyer, currency, share, TransactionKind.AH_SALE, note) : null;
-            if (paid != null && !paid.success()) return paid;
-            if (tax <= 0) return paid;
-            TransactionResult taxed = economy.withdraw(buyer, currency, tax, TransactionKind.AH_TAX, note);
-            if (!taxed.success() && paid != null) economy.deposit(buyer, currency, share, TransactionKind.REFUND, note + " refund");
-            return taxed;
+            // The seller's share and the tax leave the buyer's account in one step, or not at all.
+            return economy.charge(buyer, currency, price - tax, TransactionKind.AH_SALE, tax, TransactionKind.AH_TAX, note, note);
+        }
+
+        @Override
+        public TransactionResult fee(UUID seller, Currency currency, long amount, String note) {
+            return economy.withdraw(seller, currency, amount, TransactionKind.AH_FEE, note);
         }
 
         @Override

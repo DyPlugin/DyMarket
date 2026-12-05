@@ -30,11 +30,15 @@ import java.util.logging.Logger;
  * ({@link IoThread}), which is the only thread that ever holds the connection.
  */
 public final class SqliteStore implements EconomyStore {
-    public static final int SCHEMA = 1;
+    public static final int SCHEMA = 2;
 
     public record TopEntry(UUID id, String name, long balance) { }
 
-    public record PlayerRow(UUID id, String name, String language, long lastSeen) { }
+    public record PlayerRow(UUID id, String name, String language, long lastSeen, boolean payBlocked) {
+        public PlayerRow(UUID id, String name, String language, long lastSeen) {
+            this(id, name, language, lastSeen, false);
+        }
+    }
 
     public record Notice(long id, String key, Map<String, String> values) { }
 
@@ -131,7 +135,15 @@ public final class SqliteStore implements EconomyStore {
                 statement.execute("CREATE INDEX IF NOT EXISTS collect_owner ON collect_box(owner)");
                 statement.execute("CREATE INDEX IF NOT EXISTS notices_player ON notices(player)");
             }
-            // Later schema versions add "if (version < 2) { ... }" here.
+            if (version < 2) {
+                // 1.2.0-BETA: players can turn off payments to them (/pay toggle); sold auction items keep their
+                // material and sale time for /ah prices.
+                addColumn(statement, "players", "pay_blocked", "INTEGER DEFAULT 0");
+                addColumn(statement, "auction_listings", "material", "TEXT");
+                addColumn(statement, "auction_listings", "sold", "INTEGER DEFAULT 0");
+                statement.execute("CREATE INDEX IF NOT EXISTS auction_sold ON auction_listings(material, sold)");
+            }
+            // Later schema versions add "if (version < 3) { ... }" here.
             setMeta("schema", String.valueOf(SCHEMA));
             connection.commit();
         } catch (SQLException failure) {
@@ -140,6 +152,15 @@ public final class SqliteStore implements EconomyStore {
         } finally {
             connection.setAutoCommit(auto);
         }
+    }
+
+    /** Adds a column unless the table already has it (ALTER TABLE ADD COLUMN fails on a second run). */
+    private void addColumn(Statement statement, String table, String column, String type) throws SQLException {
+        boolean found = false;
+        try (Statement info = connection.createStatement(); ResultSet result = info.executeQuery("PRAGMA table_info(" + table + ")")) {
+            while (result.next()) if (column.equalsIgnoreCase(result.getString("name"))) found = true;
+        }
+        if (!found) statement.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + type);
     }
 
     public int schemaVersion() throws SQLException {
@@ -267,7 +288,7 @@ public final class SqliteStore implements EconomyStore {
                     account.addBatch();
                 }
             }
-            account.executeBatch();
+            if (!accounts.isEmpty()) account.executeBatch();
             for (Transaction transaction : transactions) {
                 insert.setString(1, transaction.id());
                 insert.setLong(2, transaction.timestamp());
@@ -281,14 +302,18 @@ public final class SqliteStore implements EconomyStore {
                 insert.setString(10, transaction.note());
                 insert.setString(11, transaction.externalId());
                 insert.setString(12, transaction.reversedBy());
-                if (insert.executeUpdate() == 0) logger.warning("Transaction " + transaction.id() + " was already stored; skipped.");
+                insert.addBatch();
             }
+            // One batch instead of a round trip per transaction; rows already stored (a retried flush) are skipped.
+            int[] counts = transactions.isEmpty() ? new int[0] : insert.executeBatch();
+            for (int i = 0; i < counts.length; i++)
+                if (counts[i] == 0) logger.warning("Transaction " + transactions.get(i).id() + " was already stored; skipped.");
             for (Map.Entry<String, String> mark : reversals.entrySet()) {
                 reverse.setString(1, mark.getValue());
                 reverse.setString(2, mark.getKey());
                 reverse.addBatch();
             }
-            reverse.executeBatch();
+            if (!reversals.isEmpty()) reverse.executeBatch();
             connection.commit();
         } catch (SQLException failure) {
             connection.rollback();
@@ -367,10 +392,34 @@ public final class SqliteStore implements EconomyStore {
     }
 
     public PlayerRow player(UUID id) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("SELECT uuid, name, language, last_seen FROM players WHERE uuid = ?")) {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT uuid, name, language, last_seen, pay_blocked FROM players WHERE uuid = ?")) {
             statement.setString(1, id.toString());
             try (ResultSet result = statement.executeQuery()) {
-                return result.next() ? new PlayerRow(id, result.getString(2), result.getString(3), result.getLong(4)) : null;
+                return result.next() ? new PlayerRow(id, result.getString(2), result.getString(3), result.getLong(4), result.getInt(5) != 0) : null;
+            }
+        }
+    }
+
+    /** Turns payments to a player off or on (/pay toggle). */
+    public void setPayBlocked(UUID id, boolean blocked) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("INSERT INTO players(uuid, pay_blocked, last_seen) VALUES(?, ?, ?)"
+                + " ON CONFLICT(uuid) DO UPDATE SET pay_blocked = excluded.pay_blocked")) {
+            statement.setString(1, id.toString());
+            statement.setInt(2, blocked ? 1 : 0);
+            statement.setLong(3, System.currentTimeMillis());
+            statement.executeUpdate();
+        }
+    }
+
+    /** Every balance of a currency added up, for the server total under /baltop. */
+    public long total(String currency) throws SQLException {
+        // TOTAL() adds up as a floating point number, so a huge economy cannot overflow the query; the result is
+        // exact up to 2^53 minor units and clamped above that.
+        try (PreparedStatement statement = connection.prepareStatement("SELECT TOTAL(balance) FROM accounts WHERE currency = ? AND balance > 0")) {
+            statement.setString(1, currency);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? (long) Math.min(Long.MAX_VALUE, result.getDouble(1)) : 0;
             }
         }
     }

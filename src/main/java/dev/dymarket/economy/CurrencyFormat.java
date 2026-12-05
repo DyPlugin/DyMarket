@@ -24,11 +24,25 @@ public final class CurrencyFormat {
 
     /** The number alone with grouping, for example "1,250.50". */
     public static String number(Currency currency, long minor) {
-        DecimalFormat format = new DecimalFormat("#,##0", DecimalFormatSymbols.getInstance(currency.locale()));
-        format.setMinimumFractionDigits(currency.decimals());
-        format.setMaximumFractionDigits(currency.decimals());
-        format.setRoundingMode(RoundingMode.DOWN);
-        return format.format(currency.toMajor(minor));
+        return formatter(currency.locale(), currency.decimals()).format(currency.toMajor(minor));
+    }
+
+    private record FormatKey(Locale locale, int decimals) { }
+
+    /**
+     * DecimalFormat is slow to build and not thread-safe, and amounts are formatted all the time (scoreboard
+     * placeholders, auction lore, /baltop), so each thread keeps one per locale and number of decimals.
+     */
+    private static final ThreadLocal<java.util.Map<FormatKey, DecimalFormat>> FORMATS = ThreadLocal.withInitial(java.util.HashMap::new);
+
+    private static DecimalFormat formatter(Locale locale, int decimals) {
+        return FORMATS.get().computeIfAbsent(new FormatKey(locale, decimals), key -> {
+            DecimalFormat format = new DecimalFormat("#,##0", DecimalFormatSymbols.getInstance(key.locale()));
+            format.setMinimumFractionDigits(key.decimals());
+            format.setMaximumFractionDigits(key.decimals());
+            format.setRoundingMode(RoundingMode.DOWN);
+            return format;
+        });
     }
 
     /** The plain amount without grouping or symbol, for placeholders and logs: "1250.50". */

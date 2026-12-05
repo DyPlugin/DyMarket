@@ -43,6 +43,8 @@ public class EconomyService {
     private final Object externalLock = new Object();
     private final Object rollbackLock = new Object();
     private final Object flushLock = new Object();
+    /** Accounts taken by the flush that is writing now (see {@link #evictIdle}). */
+    private final java.util.Set<Account> writing = ConcurrentHashMap.newKeySet();
     private volatile ChangeGuard guard = (player, currency, delta, kind) -> true;
     private volatile Consumer<Transaction> listener = transaction -> { };
 
@@ -95,14 +97,19 @@ public class EconomyService {
 
     /** Loads an account and gives it a row for each currency (the starting balance) and the current name. */
     public void ensure(UUID id, String name) {
-        Account account = account(id);
-        synchronized (account) {
-            if (name != null && !name.equals(account.name())) {
-                account.name(name);
-                account.dirty(true);
+        while (true) {
+            Account account = account(id);
+            synchronized (account) {
+                // Dropped from memory between the lookup and the lock: load it again, or the change would be lost.
+                if (account.evicted()) continue;
+                if (name != null && !name.equals(account.name())) {
+                    account.name(name);
+                    account.dirty(true);
+                }
+                for (Currency currency : currencies.all())
+                    if (!currency.external() && !account.has(currency.id())) account.put(currency, currency.startingBalance());
+                return;
             }
-            for (Currency currency : currencies.all())
-                if (!currency.external() && !account.has(currency.id())) account.put(currency, currency.startingBalance());
         }
     }
 
@@ -142,6 +149,64 @@ public class EconomyService {
         if (currency == null) return TransactionResult.of(Status.UNKNOWN_CURRENCY);
         if (kind == TransactionKind.PAY && !currency.transferable()) return TransactionResult.of(Status.NOT_TRANSFERABLE);
         return move(from, to, currency, amount, kind, note, null, false);
+    }
+
+    /**
+     * Moves up to {@code amount}: when the payer has less (or the receiver would pass the maximum), only what fits is
+     * moved. Used for refunds that should pay what they can instead of nothing. {@code balance} in the result is the
+     * payer's new balance; the transaction says how much was moved.
+     */
+    public TransactionResult transferUpTo(UUID from, UUID to, Currency currency, long amount, TransactionKind kind, String note) {
+        if (currency == null) return TransactionResult.of(Status.UNKNOWN_CURRENCY);
+        if (currency.external()) {
+            long available = Math.min(amount, balance(from, currency));
+            if (available <= 0) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, 0);
+            return move(from, to, currency, available, kind, note, null, false);
+        }
+        return move(from, to, currency, amount, kind, note, null, true);
+    }
+
+    /**
+     * Takes a price made of two parts in one step: {@code share} (logged as {@code shareKind}, it goes on to a seller
+     * later) and {@code tax} (logged as {@code taxKind}, it leaves the economy). Either both parts are taken or
+     * nothing is, so a payment can never stop half way. Zero parts are skipped.
+     */
+    public TransactionResult charge(UUID from, Currency currency, long share, TransactionKind shareKind, long tax, TransactionKind taxKind,
+                                    String note, String taxNote) {
+        if (currency == null) return TransactionResult.of(Status.UNKNOWN_CURRENCY);
+        if (share < 0 || tax < 0 || share + tax <= 0) return TransactionResult.of(Status.INVALID_AMOUNT);
+        if (share > 0 && !guard.allow(from, currency, -share, shareKind)) return TransactionResult.of(Status.CANCELLED);
+        if (tax > 0 && !guard.allow(from, currency, -tax, taxKind)) return TransactionResult.of(Status.CANCELLED);
+        if (currency.external()) {
+            TransactionResult paid = share > 0 ? moveExternal(from, null, currency, share, shareKind, note, null) : null;
+            if (paid != null && !paid.success()) return paid;
+            if (tax <= 0) return paid;
+            TransactionResult taxed = moveExternal(from, null, currency, tax, taxKind, taxNote, null);
+            if (!taxed.success() && paid != null) moveExternal(null, from, currency, share, TransactionKind.REFUND, note + " refund", null);
+            return taxed.success() && paid != null ? TransactionResult.success(taxed.balance(), concat(paid.transactions(), taxed.transactions())) : taxed;
+        }
+        while (true) {
+            Account account = loadOrNull(from);
+            if (account == null) return TransactionResult.of(Status.UNAVAILABLE);
+            List<Transaction> logged = new ArrayList<>();
+            long after;
+            synchronized (account) {
+                if (account.evicted()) continue;
+                long before = account.get(currency);
+                long total = share + tax;
+                if (before < total) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, before);
+                after = before - total;
+                account.put(currency, after);
+                long now = System.currentTimeMillis();
+                if (share > 0) logged.add(new Transaction(Transaction.newId(), now, shareKind, currency.id(), from, null, share,
+                        before - share, 0, note, null, null));
+                if (tax > 0) logged.add(new Transaction(Transaction.newId(), now, taxKind, currency.id(), from, null, tax,
+                        after, 0, taxNote, null, null));
+                logged.forEach(this::record);
+            }
+            logged.forEach(listener);
+            return TransactionResult.success(after, logged);
+        }
     }
 
     /**
@@ -458,6 +523,7 @@ public class EconomyService {
                 synchronized (account) {
                     if (!account.dirty()) continue;
                     snapshots.add(new EconomyStore.AccountSnapshot(account.id(), account.name(), account.snapshot()));
+                    writing.add(account);
                     account.dirty(false);
                     taken.add(account);
                 }
@@ -485,6 +551,8 @@ public class EconomyService {
                 for (Transaction next; (next = pending.poll()) != null; ) later.add(next);
                 pending.addAll(transactions);
                 pending.addAll(later);
+            } finally {
+                taken.forEach(writing::remove);
             }
         }
     }
@@ -501,7 +569,9 @@ public class EconomyService {
             if (accounts.size() <= max) return;
             if (keep.test(account.id())) continue;
             synchronized (account) {
-                if (account.dirty()) continue;
+                // An account being written right now looks clean but is not on disk yet; if that write fails it
+                // becomes dirty again, so it must stay in memory until the write is over.
+                if (account.dirty() || writing.contains(account)) continue;
                 account.evict();
                 accounts.remove(account.id(), account);
             }

@@ -48,6 +48,13 @@ final class ConfigValidator {
         prices(config, "auction.min-price", "auction.max-price");
         bounded(config, "auction.max-listings", 0, 100000);
         bounded(config, "auction.gui.rows", 2, 6);
+        number(config, "auction.listing-fee.flat", 0, true);
+        percent(config, "auction.listing-fee.percent");
+        if (config.contains("auction.listing-fee") && !config.isConfigurationSection("auction.listing-fee"))
+            invalid("auction.listing-fee", "expected a section with flat and percent");
+        bounded(config, "auction.price-history.days", 1, 3650);
+        if (config.contains("auction.price-history") && !config.isConfigurationSection("auction.price-history"))
+            invalid("auction.price-history", "expected a section with enabled and days");
         if (!Set.of("newest", "price-asc", "price-desc").contains(config.getString("auction.gui.sort", "newest")))
             invalid("auction.gui.sort", "expected newest, price-asc or price-desc");
         stringList(config, "auction.blacklist");
@@ -81,7 +88,8 @@ final class ConfigValidator {
         for (String key : config.getKeys(true)) {
             if ((key.endsWith(".enabled") || key.endsWith(".check") || key.endsWith("-after") || key.endsWith(".transferable")
                     || key.endsWith(".vault") || key.endsWith(".discord") || key.endsWith("announce-topups")
-                    || key.endsWith("confirm-purchase") || key.endsWith("broadcast-sales"))
+                    || key.endsWith("confirm-purchase") || key.endsWith("broadcast-sales") || key.endsWith("allow-toggle")
+                    || key.endsWith("show-total") || key.endsWith("gui.categories"))
                     && !config.isConfigurationSection(key) && !(config.get(key) instanceof Boolean))
                 invalid(key, "expected true or false");
         }

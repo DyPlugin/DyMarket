@@ -53,7 +53,16 @@ public record Currency(String id, String name, String plural, String symbol, boo
         return BigDecimal.valueOf(minor, decimals);
     }
 
+    /** Powers of ten that are exact doubles, for the fast path of {@link #toDouble}. */
+    private static final double[] POWERS = {1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8};
+    private static final long EXACT = 1L << 53;
+
+    /**
+     * Major units as a double (Vault asks for these all the time). Dividing two exact doubles rounds once, to the
+     * same nearest double BigDecimal would give, so small enough amounts skip the BigDecimal.
+     */
     public double toDouble(long minor) {
+        if (decimals < POWERS.length && minor > -EXACT && minor < EXACT) return minor / POWERS[decimals];
         return toMajor(minor).doubleValue();
     }
 

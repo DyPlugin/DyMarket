@@ -111,6 +111,34 @@ public final class AuctionStore implements AuctionService.Storage {
     }
 
     @Override
+    public boolean markSold(String id, UUID buyer, String material, long time) throws SQLException {
+        try (PreparedStatement statement = db().prepareStatement(
+                "UPDATE auction_listings SET status = 'SOLD', buyer = ?, material = ?, sold = ? WHERE id = ? AND status = 'ACTIVE'")) {
+            statement.setString(1, buyer == null ? null : buyer.toString());
+            statement.setString(2, material == null || material.isEmpty() ? null : material);
+            statement.setLong(3, time);
+            statement.setString(4, id);
+            return statement.executeUpdate() == 1;
+        }
+    }
+
+    @Override
+    public List<AuctionService.Sale> sales(String material, String currency, long since, int limit) throws SQLException {
+        List<AuctionService.Sale> list = new ArrayList<>();
+        try (PreparedStatement statement = db().prepareStatement("SELECT price, amount FROM auction_listings WHERE material = ? AND status = 'SOLD'"
+                + " AND currency = ? AND sold >= ? ORDER BY sold DESC LIMIT ?")) {
+            statement.setString(1, material);
+            statement.setString(2, currency);
+            statement.setLong(3, since);
+            statement.setInt(4, limit);
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) list.add(new AuctionService.Sale(result.getLong(1), result.getInt(2)));
+            }
+        }
+        return list;
+    }
+
+    @Override
     public boolean updatePrice(String id, long price) throws SQLException {
         try (PreparedStatement statement = db().prepareStatement("UPDATE auction_listings SET price = ? WHERE id = ? AND status = 'ACTIVE'")) {
             statement.setLong(1, price);

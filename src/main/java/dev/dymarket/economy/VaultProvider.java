@@ -56,8 +56,38 @@ public final class VaultProvider implements Economy {
         if (online != null) return online.getUniqueId();
         UUID cached = plugin.economy().cachedByName(name);
         if (cached != null) return cached;
+        // DyMarket's own player table and the server's cache come before Bukkit.getOfflinePlayer(name), which may
+        // ask Mojang over the network and hold the calling thread for seconds.
+        try {
+            dev.dymarket.storage.SqliteStore.PlayerRow row = plugin.io().call(() -> plugin.store().playerByName(name));
+            if (row != null) return row.id();
+        } catch (Exception failure) {
+            plugin.getLogger().warning("Vault player lookup failed: " + failure.getMessage());
+        }
+        OfflinePlayer known = cachedOffline(name);
+        if (known != null) return known.getUniqueId();
         OfflinePlayer offline = Bukkit.getOfflinePlayer(name);
         return offline.getUniqueId();
+    }
+
+    /** Paper's Bukkit.getOfflinePlayerIfCached(name), looked up once; null on Spigot or when unknown. */
+    private static final java.lang.reflect.Method IF_CACHED = ifCached();
+
+    private static java.lang.reflect.Method ifCached() {
+        try {
+            return Bukkit.class.getMethod("getOfflinePlayerIfCached", String.class);
+        } catch (NoSuchMethodException | LinkageError missing) {
+            return null;
+        }
+    }
+
+    private static OfflinePlayer cachedOffline(String name) {
+        if (IF_CACHED == null) return null;
+        try {
+            return (OfflinePlayer) IF_CACHED.invoke(null, name);
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            return null;
+        }
     }
 
     private UUID id(OfflinePlayer player) {

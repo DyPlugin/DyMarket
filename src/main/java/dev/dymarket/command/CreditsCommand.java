@@ -93,6 +93,10 @@ public final class CreditsCommand implements CommandExecutor, TabCompleter {
                 Commands.reply(plugin, player, "pay.self");
                 return;
             }
+            if (Commands.refusesPayments(plugin, target.id())) {
+                Commands.reply(plugin, player, "pay.blocked", Commands.values("{player}", target.display()));
+                return;
+            }
             TransactionResult result = plugin.credits().send(player.getUniqueId(), target.id(), amount.getAsLong());
             Map<String, String> values = Commands.money(credits, amount.getAsLong());
             values.put("{player}", target.display());

@@ -354,6 +354,9 @@ public final class EstateModule implements EstateService.Platform {
         Map<String, String> values = service.values(listing, plugin.currencies().get(listing.currency()));
         values.put("{type}", plugin.messages().get(reader, listing.type() == EstateListing.Type.SALE ? "estate.type-sale" : "estate.type-rent"));
         values.put("{time}", listing.expires() <= 0 ? "-" : remaining(reader, listing.expires() - service.now()));
+        Currency currency = plugin.currencies().get(listing.currency());
+        int chunks = listing.chunks().size();
+        values.put("{each}", chunks > 1 && currency != null ? CurrencyFormat.format(currency, listing.price() / chunks) : null);
         return values;
     }
 
@@ -378,15 +381,8 @@ public final class EstateModule implements EstateService.Platform {
 
         @Override
         public TransactionResult charge(UUID payer, Currency currency, long price, long tax, TransactionKind kind, String note) {
-            long balance = economy.balance(payer, currency);
-            if (balance < price) return TransactionResult.of(TransactionResult.Status.INSUFFICIENT_FUNDS, balance);
-            long share = price - tax;
-            TransactionResult paid = share > 0 ? economy.withdraw(payer, currency, share, kind, note) : null;
-            if (paid != null && !paid.success()) return paid;
-            if (tax <= 0) return paid;
-            TransactionResult taxed = economy.withdraw(payer, currency, tax, kind, note + " tax");
-            if (!taxed.success() && paid != null) economy.deposit(payer, currency, share, TransactionKind.REFUND, note + " refund");
-            return taxed;
+            // The owner's share and the tax leave the payer's account in one step, or not at all.
+            return economy.charge(payer, currency, price - tax, kind, tax, kind, note, note + " tax");
         }
 
         @Override
@@ -406,10 +402,10 @@ public final class EstateModule implements EstateService.Platform {
 
         @Override
         public long refundFromOwner(UUID owner, UUID tenant, Currency currency, long amount, String note) {
-            long move = Math.min(amount, economy.balance(owner, currency));
-            if (move <= 0) return 0;
-            TransactionResult moved = economy.transfer(owner, tenant, currency, move, TransactionKind.REFUND, note);
-            return moved.success() ? move : 0;
+            // Pays what the owner has, decided under the account lock, so a payment at the same moment cannot
+            // turn a part refund into none.
+            TransactionResult moved = economy.transferUpTo(owner, tenant, currency, amount, TransactionKind.REFUND, note);
+            return moved.success() && moved.transaction() != null ? moved.transaction().amount() : 0;
         }
     }
 }

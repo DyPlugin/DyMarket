@@ -45,9 +45,11 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
 
     /** Rows shown to players on a help page; the console sees all rows at once. */
     static final int HELP_PAGE_SIZE = 8;
-    static final List<String> PLAYER_HELP = List.of("balance", "balance-others", "pay", "baltop", "credits", "credits-send",
-            "credits-exchange", "ah", "ah-sell", "ah-search", "ah-collect", "estate", "estate-sell", "estate-rent", "estate-mine",
-            "language", "short");
+    static final List<String> PLAYER_HELP = List.of("balance", "balance-others", "pay", "pay-toggle", "baltop", "history", "credits",
+            "credits-send", "credits-exchange", "ah", "ah-sell", "ah-search", "ah-prices", "ah-collect", "estate", "estate-sell",
+            "estate-rent", "estate-mine", "language", "short");
+    /** Rows of the player's own transaction history per page. */
+    private static final int HISTORY_PAGE = 8;
     static final List<String> ADMIN_HELP = List.of("give", "take", "set", "reset", "log", "rollback", "merge", "import",
             "ah-remove", "ah-price", "ah-purge", "estate-unlist", "lang", "reload", "dyma", "eco");
     /** /economy (/eco): only the balance commands, for staff who manage money. */
@@ -72,6 +74,11 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
         switch (sub) {
             case "help" -> help(sender, false, args.length > 1 ? args[1] : null, "/" + label);
             case "language" -> language(sender, args);
+            case "history" -> {
+                // "/dymarket history <player>" was the staff log before 1.2.0-BETA; staff keep it, players see their own.
+                if (args.length >= 2 && Commands.page(args[1], -1) < 0 && sender.hasPermission("dymarket.admin.economy")) log(sender, args);
+                else history(sender, "/" + label + " " + args[0], args.length >= 2 ? args[1] : null);
+            }
             case "admin" -> admin(sender, "/" + label + " " + args[0], Arrays.copyOfRange(args, 1, args.length));
             default -> {
                 if (!LEGACY_ADMIN_WORDS.contains(sub) || !adminAction(sender, sub, args))
@@ -129,7 +136,7 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
             case "take" -> { if (economyAdmin(sender)) take(sender, args); }
             case "set" -> { if (economyAdmin(sender)) set(sender, args); }
             case "reset" -> { if (economyAdmin(sender)) reset(sender, args); }
-            case "log" -> { if (economyAdmin(sender)) log(sender, args); }
+            case "log", "history" -> { if (economyAdmin(sender)) log(sender, args); }
             case "rollback" -> { if (economyAdmin(sender)) rollback(sender, args); }
             case "merge" -> { if (economyAdmin(sender)) merge(sender, args); }
             case "import" -> { if (economyAdmin(sender)) importBalances(sender, args); }
@@ -177,6 +184,11 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
                 case "balance" -> player && sender.hasPermission("dymarket.balance");
                 case "balance-others" -> sender.hasPermission("dymarket.balance.others");
                 case "pay" -> player && plugin.getConfig().getBoolean("pay.enabled", true) && sender.hasPermission("dymarket.pay");
+                case "pay-toggle" -> player && plugin.getConfig().getBoolean("pay.enabled", true)
+                        && plugin.getConfig().getBoolean("pay.allow-toggle", true) && sender.hasPermission("dymarket.pay.toggle");
+                case "history" -> player && plugin.getConfig().getBoolean("history.enabled", true) && sender.hasPermission("dymarket.history");
+                case "ah-prices" -> player && auction && plugin.getConfig().getBoolean("auction.price-history.enabled", true)
+                        && sender.hasPermission("dymarket.ah");
                 case "baltop" -> sender.hasPermission("dymarket.baltop");
                 case "credits" -> player && credits && sender.hasPermission("dymarket.credits");
                 case "credits-send" -> player && credits && sender.hasPermission("dymarket.credits.send");
@@ -492,6 +504,61 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
         });
     }
 
+    /** /dymarket history [page]: the player's own transactions, newest first. */
+    private void history(CommandSender sender, String root, String pageText) {
+        if (!(sender instanceof Player player)) {
+            plugin.messages().send(sender, "general.player-only");
+            return;
+        }
+        if (!plugin.getConfig().getBoolean("history.enabled", true)) {
+            plugin.messages().send(sender, "general.feature-disabled");
+            return;
+        }
+        if (!sender.hasPermission("dymarket.history")) {
+            plugin.messages().send(sender, "general.no-permission");
+            return;
+        }
+        int page = Commands.page(pageText, 1);
+        UUID id = player.getUniqueId();
+        plugin.io().execute(() -> {
+            try {
+                plugin.economy().flush();
+                int total = plugin.store().transactionCount(id);
+                int pages = Math.max(1, (total + HISTORY_PAGE - 1) / HISTORY_PAGE);
+                List<Transaction> list = plugin.store().transactions(id, (page - 1) * HISTORY_PAGE, HISTORY_PAGE);
+                if (list.isEmpty()) {
+                    Commands.reply(plugin, sender, total == 0 ? "history.empty" : "general.invalid-page",
+                            Commands.values("{pages}", String.valueOf(pages)));
+                    return;
+                }
+                SimpleDateFormat time = new SimpleDateFormat("MM-dd HH:mm");
+                List<String> lines = new ArrayList<>();
+                lines.add(plugin.messages().get(sender, "history.header", Commands.values("{page}", String.valueOf(page), "{pages}", String.valueOf(pages))));
+                for (Transaction transaction : list) {
+                    Currency currency = plugin.currencies().get(transaction.currency());
+                    String amount = currency == null ? transaction.amount() + " " + transaction.currency()
+                            : CurrencyFormat.format(currency, transaction.amount());
+                    boolean incoming = id.equals(transaction.to());
+                    UUID other = incoming ? transaction.from() : transaction.to();
+                    lines.add(plugin.messages().get(sender, incoming ? "history.line-in" : "history.line-out", Commands.values(
+                            "{time}", time.format(new Date(transaction.timestamp())), "{id}", transaction.id(),
+                            "{kind}", plugin.messages().get(sender, "history.kind." + kindKey(transaction.kind())),
+                            "{amount}", amount, "{other}", other == null ? "" : name(other))));
+                }
+                if (page < pages) lines.add(plugin.messages().get(sender, "history.next", Commands.values("{command}", root + " " + (page + 1))));
+                Commands.replyLines(plugin, sender, lines);
+            } catch (Exception failure) {
+                plugin.getLogger().warning("Could not read the transaction history: " + failure.getMessage());
+                Commands.reply(plugin, sender, "general.storage-error");
+            }
+        });
+    }
+
+    /** "ah-sale" for AH_SALE: the message key under history.kind. */
+    public static String kindKey(TransactionKind kind) {
+        return kind.name().toLowerCase(java.util.Locale.ROOT).replace('_', '-');
+    }
+
     private String name(UUID id) {
         var account = plugin.economy().cached(id);
         if (account != null && account.name() != null) return account.name();
@@ -674,6 +741,8 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
         }
         if (args.length == 1) {
             List<String> options = new ArrayList<>(CommandWords.choices(turkish, "help", "language"));
+            if (sender instanceof Player && plugin.getConfig().getBoolean("history.enabled", true) && sender.hasPermission("dymarket.history"))
+                options.add(CommandWords.display("history", turkish));
             if (anyAdmin(sender)) options.add("admin");
             return Commands.complete(args[0], options);
         }

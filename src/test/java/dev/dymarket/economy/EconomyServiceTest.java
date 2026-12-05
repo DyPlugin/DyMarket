@@ -30,7 +30,9 @@ class EconomyServiceTest {
     static final class FakeStore implements EconomyStore {
         final Map<UUID, Map<String, Long>> balances = new ConcurrentHashMap<>();
         final Map<String, Transaction> transactions = new ConcurrentHashMap<>();
-        boolean fail;
+        volatile boolean fail;
+        /** When set, save() signals {@code entered} and waits for {@code release} before it runs. */
+        volatile CountDownLatch entered, release;
 
         @Override public StoredAccount loadAccount(UUID id) {
             Map<String, Long> stored = balances.get(id);
@@ -44,6 +46,10 @@ class EconomyServiceTest {
         @Override public Transaction transaction(String id) { return transactions.get(id); }
 
         @Override public void save(List<AccountSnapshot> accounts, List<Transaction> logged, Map<String, String> reversals) throws Exception {
+            if (release != null) {
+                entered.countDown();
+                release.await(10, TimeUnit.SECONDS);
+            }
             if (fail) throw new java.sql.SQLException("disk full");
             for (AccountSnapshot snapshot : accounts) balances.computeIfAbsent(snapshot.id(), k -> new HashMap<>()).putAll(snapshot.balances());
             for (Transaction transaction : logged) transactions.put(transaction.id(), transaction);
@@ -215,5 +221,57 @@ class EconomyServiceTest {
         economy.deposit(bob, MONEY, 1, TransactionKind.GIVE, null);
         assertFalse(economy.importBalance(bob, "Bob", MONEY, 99_999));
         assertEquals(10_001, economy.balance(bob, MONEY));
+    }
+
+    // ---- 1.2.0 ------------------------------------------------------------------------------------------
+
+    @Test void aTwoPartChargeTakesBothPartsOrNothing() {
+        TransactionResult paid = economy.charge(alice, MONEY, 6_000, TransactionKind.AH_SALE, 1_000, TransactionKind.AH_TAX, "buy", "tax");
+        assertTrue(paid.success());
+        assertEquals(3_000, paid.balance());
+        assertEquals(2, paid.transactions().size());
+        assertEquals(TransactionKind.AH_SALE, paid.transactions().get(0).kind());
+        assertEquals(TransactionKind.AH_TAX, paid.transactions().get(1).kind());
+        assertEquals(3_000, economy.balance(alice, MONEY));
+
+        TransactionResult refused = economy.charge(alice, MONEY, 2_500, TransactionKind.AH_SALE, 1_000, TransactionKind.AH_TAX, "buy", "tax");
+        assertEquals(Status.INSUFFICIENT_FUNDS, refused.status(), "the share alone would fit, the whole price does not");
+        assertEquals(3_000, economy.balance(alice, MONEY), "nothing taken");
+
+        TransactionResult feeOnly = economy.charge(alice, MONEY, 0, TransactionKind.AH_SALE, 500, TransactionKind.AH_FEE, "fee", "fee");
+        assertTrue(feeOnly.success());
+        assertEquals(1, feeOnly.transactions().size(), "zero parts are skipped");
+        assertEquals(Status.INVALID_AMOUNT, economy.charge(alice, MONEY, 0, TransactionKind.AH_SALE, 0, TransactionKind.AH_TAX, "", "").status());
+        assertEquals(Status.INVALID_AMOUNT, economy.charge(alice, MONEY, -1, TransactionKind.AH_SALE, 5, TransactionKind.AH_TAX, "", "").status());
+    }
+
+    @Test void transferUpToMovesWhatThereIs() {
+        TransactionResult moved = economy.transferUpTo(alice, bob, MONEY, 25_000, TransactionKind.REFUND, "refund");
+        assertTrue(moved.success());
+        assertEquals(10_000, moved.transaction().amount(), "only the payer's balance");
+        assertEquals(0, economy.balance(alice, MONEY));
+        assertEquals(20_000, economy.balance(bob, MONEY));
+        assertFalse(economy.transferUpTo(alice, bob, MONEY, 100, TransactionKind.REFUND, "refund").success(), "nothing left");
+        assertEquals(20_000, economy.balance(bob, MONEY));
+    }
+
+    @Test void anAccountBeingWrittenIsNotEvictedSoAFailedWriteLosesNothing() throws Exception {
+        economy.deposit(alice, MONEY, 1_000, TransactionKind.GIVE, null);
+        store.fail = true;
+        store.entered = new CountDownLatch(1);
+        store.release = new CountDownLatch(1);
+        Thread flusher = new Thread(economy::flush);
+        flusher.start();
+        assertTrue(store.entered.await(5, TimeUnit.SECONDS), "the write started");
+        economy.evictIdle(id -> false, 0);
+        assertTrue(economy.loaded(alice), "the account is in flight and stays in memory");
+        store.release.countDown();
+        flusher.join(5_000);
+        store.release = null;
+        store.fail = false;
+        economy.flush();
+        assertEquals(11_000L, store.balances.get(alice).get("money"), "the retried write saved the deposit");
+        economy.evictIdle(id -> false, 0);
+        assertEquals(11_000, economy.balance(alice, MONEY));
     }
 }

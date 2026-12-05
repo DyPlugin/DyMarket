@@ -6,18 +6,20 @@
 
 DyMarket is one light economy plugin for survival, SMP, Towny/Earth and Skyblock servers. It keeps balances in several currencies, delivers web-store credits safely, runs an auction house and lets players sell or rent their DyClaim land, with one SQLite file, no database server and one JAR for every server build.
 
-DyMarket combines a multi-currency economy with a Vault provider, a transaction log with rollback, an idempotent credits bridge for webstores and RCON, a buy-it-now auction house with a chest GUI and a full command path, and estate sale and rent on top of DyClaim. **Version 1.1.0-BETA** brings the same commands, help pages and look as the rest of the Dy family, an auction house that works the way players expect, with tools for staff, and adjustable cooldowns. BETA means details may still change before the first stable release; DyMarket backs up its data file automatically on every start.
+DyMarket combines a multi-currency economy with a Vault provider, a transaction log with rollback, an idempotent credits bridge for webstores and RCON, a buy-it-now auction house with a chest GUI and a full command path, and estate sale and rent on top of DyClaim. **Version 1.2.0-BETA** makes money safer and faster, and adds `/pay toggle`, your own transaction history, a server total in `/baltop`, an optional listing fee, auction price history and category filters in the auction house. BETA means details may still change before the first stable release; DyMarket backs up its data file automatically on every start.
 
 ---
 
-## New in 1.1.0-BETA
+## New in 1.2.0-BETA
 
-- **Feels like the rest of the family.** The same `[DyMarket]` prefix style as DyClaim, help in short pages (`/market help 2`) and every staff command under `/dymarket admin`, with `/dyma` as its shortcut. `/market` and `/dym` open the same menu as `/dymarket`, and `/economy` (`/eco`) holds only the money commands for staff.
-- **Mistakes explain themselves.** A wrong amount, currency or word now shows the problem and then the right way to type the command. TAB suggests amounts where an amount goes and currencies only after it, and `/dyma give <player> credits 100` works as well as `/dyma give <player> 100 credits`.
-- **A classic auction house.** Click **Search** and type what you want in chat. The bottom bar holds sort, search, a short guide, your items for sale and your collection box. Window titles carry no colour code, so they stay readable with dark resource packs too. Staff can remove a listing or change its price straight from the window.
-- **Short numbers.** New listings, leases and transactions get plain numbers (`#12`) instead of random codes.
-- **Cooldowns.** Seconds to wait between payments, credit transfers, exchanges, auction sales and purchases and estate listings and purchases, each set under `cooldowns`. `dymarket.bypass.cooldown` skips them.
-- **`/dyma reset <player> [currency]`** puts a balance back to its starting amount.
+- **Turn off payments.** `/pay toggle` stops other players from paying you or sending you credits; the same command turns it back on.
+- **Your own history.** `/dymarket history [page]` lists your last payments, sales, rent and refunds, with the amount, the other player and the time.
+- **A fuller `/baltop`.** The list ends with the server total of that currency and your own place.
+- **Auction price history.** `/ah prices` shows the lowest, average and highest price per item that the item in your hand sold for recently.
+- **Category filter.** A button in the auction house shows only Blocks, Tools, Combat, Food, Potions, Books, Redstone or Other.
+- **Optional listing fee.** A fixed amount, a percent of the price, or both, taken when an item is listed (off by default).
+- **Clearer windows.** Stacks show the price per item, estate listings the price per chunk, and the confirm window your balance before and after.
+- **Safer money.** A two-part payment is taken all at once or not at all, a purchase is refused if staff changed the price after you looked, a failed save can no longer lose a balance, and rent is never charged twice after downtime. See the [changelog](CHANGELOG.md).
 
 ---
 
@@ -49,11 +51,11 @@ Planned for later releases: Bedrock forms, bidding auctions and buy orders, MySQ
 
 | Server | JAR |
 | --- | --- |
-| Bukkit, Spigot, Paper, Purpur, Folia | `DyMarket-1.1.0-BETA.jar` |
+| Bukkit, Spigot, Paper, Purpur, Folia | `DyMarket-1.2.0-BETA.jar` |
 
 Java 17 bytecode; use the Java runtime your server needs. Release listing: Minecraft 1.20.x through 26.x. Optional: Vault (to serve or use a Vault economy), DyClaim 1.3.1 or later (estate), PlaceholderAPI and DyDiscord (detected; it has no staff-alert API yet). The SQLite driver comes with the server; DyMarket bundles no libraries.
 
-[Downloads](https://github.com/DyPlugin/DyMarket/releases/tag/1.1.0-BETA) · [Changelog](CHANGELOG.md)
+[Downloads](https://github.com/DyPlugin/DyMarket/releases/tag/1.2.0-BETA) · [Changelog](CHANGELOG.md)
 
 ## Commands
 
@@ -61,6 +63,7 @@ Java 17 bytecode; use the Java runtime your server needs. Release listing: Minec
 |---|---|
 | `/balance [player] [currency]` | Show your balance, or another player's |
 | `/pay <player> <amount> [currency] [confirm]` | Send money to a player |
+| `/pay toggle` | Stop or allow payments to you (`pay.allow-toggle`) |
 | `/baltop [currency] [page]` | Top balances |
 | `/credits` | Show your credits |
 | `/credits send <player> <amount>` | Send credits to a player |
@@ -74,6 +77,7 @@ Java 17 bytecode; use the Java runtime your server needs. Release listing: Minec
 | `/ah mine` | Your listings; cancel from here |
 | `/ah cancel <id>` | Cancel one of your listings |
 | `/ah collect` | Open your collection box |
+| `/ah prices` | Recent sale prices of the item in your hand |
 | `/estate sell <price> [currency] [here]` | Put the connected claims you stand in up for sale |
 | `/estate rent <price> <days> [currency] [here]` | Offer them for rent, priced per period of `<days>` |
 | `/estate unlist [id]` | Take your listing down |
@@ -86,6 +90,7 @@ Java 17 bytecode; use the Java runtime your server needs. Release listing: Minec
 | `/estate evict [id]` | End your tenant's lease when the paid period ends |
 | `/estate mine` | Your listings and leases |
 | `/dymarket help [page]` | Show the commands you may use, a page at a time |
+| `/dymarket history [page]` | Your own transactions |
 | `/dymarket language <auto/en/tr/de/es/ru>` | Save your language; from the console, set the server language |
 | `/dymarket admin [page]` | The staff help; `/dyma` is its shortcut |
 | `/dyma give <player> <amount> [currency] [txid]` | Add to a balance; with a `txid`, at most once |
@@ -119,6 +124,8 @@ Java 17 bytecode; use the Java runtime your server needs. Release listing: Minec
 | `dymarket.balance` | true | `/balance` |
 | `dymarket.balance.others` | op | Other players' balances |
 | `dymarket.pay` | true | `/pay` |
+| `dymarket.pay.toggle` | true | `/pay toggle` |
+| `dymarket.history` | true | `/dymarket history` |
 | `dymarket.baltop` | true | `/baltop` |
 | `dymarket.baltop.hidden` | false | Leave this player out of `/baltop` |
 | `dymarket.credits` | true | `/credits` |
@@ -142,6 +149,7 @@ Java 17 bytecode; use the Java runtime your server needs. Release listing: Minec
 | `dymarket.bypass.ratelimit` | op | Skip the rate limits on `/pay`, `/credits send` and auction purchases |
 | `dymarket.bypass.cooldown` | op | Skip every wait set under `cooldowns` |
 | `dymarket.bypass.tax` | false | No auction or estate tax on what this player lists |
+| `dymarket.bypass.fee` | false | No auction listing fee |
 
 `baltop.exclude-permission` names the permission that hides players from `/baltop` (`dymarket.baltop.hidden` by default).
 
@@ -210,9 +218,9 @@ cooldowns:
   estate-buy: 5
 ```
 
-**Payments and security.** `pay.min-amount`, and `pay.confirm-above` asks for a confirmation at or above an amount (0 never asks). `security.rate-limit.pay-per-minute` (10, shared by `/pay` and `/credits send`) and `security.rate-limit.ah-buy-per-minute` (20); 0 turns a limit off. Payments, Vault payments, auction sales and estate sales and rent at or above `security.alert.transfer-above` are shown in the console and to online players with `security.alert.notify-permission`. `security.alert.discord` is reserved for DyDiscord: DyDiscord has no staff-alert API yet, so DyMarket logs one line at start and the alerts stay in game and in the console.
+**Payments and security.** `pay.min-amount`, and `pay.confirm-above` asks for a confirmation at or above an amount (0 never asks). `pay.allow-toggle` lets players use `/pay toggle`, `history.enabled` turns `/dymarket history` on and `baltop.show-total` adds the server total and your place to `/baltop`. `security.rate-limit.pay-per-minute` (10, shared by `/pay` and `/credits send`) and `security.rate-limit.ah-buy-per-minute` (20); 0 turns a limit off. Payments, Vault payments, auction sales and estate sales and rent at or above `security.alert.transfer-above` are shown in the console and to online players with `security.alert.notify-permission`. `security.alert.discord` is reserved for DyDiscord: DyDiscord has no staff-alert API yet, so DyMarket logs one line at start and the alerts stay in game and in the console.
 
-**Auction.** `auction.duration-hours` (48), `auction.tax-percent` (5.0; tax leaves the economy), `auction.min-price` and `auction.max-price`, `auction.max-listings` (7; 0 means no limit; `dymarket.ah.limit.<n>` overrides it), `auction.currency` and `auction.allowed-currencies`, `auction.confirm-purchase`, `auction.broadcast-sales`, an item `auction.blacklist`, `auction.block-items-with-lore-containing`, `auction.gui.rows` and `auction.gui.sort` (`newest`, `price-asc` or `price-desc`). The tax is fixed when the item is listed, from `auction.tax-percent` or the seller's lowest `dymarket.ah.tax.<n>`, so a later change does not touch running listings. The collection box keeps items with a reason: `EXPIRED`, `CANCELLED`, `REMOVED` (by staff), `FULL_INVENTORY` (the buyer's inventory was full) or `PURCHASE` (the buyer left before delivery).
+**Auction.** `auction.duration-hours` (48), `auction.tax-percent` (5.0; tax leaves the economy), `auction.min-price` and `auction.max-price`, `auction.max-listings` (7; 0 means no limit; `dymarket.ah.limit.<n>` overrides it), `auction.currency` and `auction.allowed-currencies`, `auction.confirm-purchase`, `auction.broadcast-sales`, an item `auction.blacklist`, `auction.block-items-with-lore-containing`, `auction.gui.rows`, `auction.gui.sort` (`newest`, `price-asc` or `price-desc`) and `auction.gui.categories` (the category button). `auction.listing-fee.flat` and `auction.listing-fee.percent` (both 0) set a fee that is taken when an item is listed; it leaves the economy and `dymarket.bypass.fee` skips it. `auction.price-history.enabled` and `auction.price-history.days` (30) control `/ah prices`. The tax is fixed when the item is listed, from `auction.tax-percent` or the seller's lowest `dymarket.ah.tax.<n>`, so a later change does not touch running listings. The collection box keeps items with a reason: `EXPIRED`, `CANCELLED`, `REMOVED` (by staff), `FULL_INVENTORY` (the buyer's inventory was full) or `PURCHASE` (the buyer left before delivery).
 
 **Estate.** Needs DyClaim 1.3.1 or later; with an older DyClaim or none, the estate module turns itself off with one console line and the rest of DyMarket keeps working. A listing covers the connected group of your claims around the chunk you stand in, up to `estate.max-chunks-per-listing` (64) chunks. There is no estate listing limit unless a player has `dymarket.estate.limit.<n>`. The estate tax comes from `estate.tax-percent` (only `dymarket.bypass.tax` changes it) and is fixed when the claims are listed.
 
@@ -252,7 +260,7 @@ A synchronous call or a Vault call for an offline player whose account is not in
 
 Everything is stored in one SQLite file, `plugins/DyMarket/data.db` (`storage.file`), with these tables: `accounts`, `transactions`, `auction_listings`, `collect_box`, `estate_listings`, `estate_leases`, `players` (names and language choices), `notices` (messages waiting for offline players) and `meta` (the schema version). On every start, before the file is opened, DyMarket copies it to `plugins/DyMarket/backups/data-<date>.db` and keeps the last seven copies. Balances are kept in memory and written in the background every `storage.flush-interval-ticks`; everything still waiting is written when the server stops. Disk work never runs on the main or a region thread. If the server has no SQLite driver, or the file cannot be opened, DyMarket says so in one console line and turns itself off.
 
-The current file is schema 1; columns added since the first build (the fixed tax of auction and estate listings and leases, the lease owner's name and the eviction flag) are added in place on start. Later versions convert the file automatically, and a file written by a newer DyMarket is refused rather than changed.
+The current file is schema 2. 1.2.0-BETA adds the payment switch of each player and the material and sale time of sold auction items (for `/ah prices`); these and the older added columns are added in place on start. Later versions convert the file automatically, and a file written by a newer DyMarket is refused rather than changed.
 
 Missing settings and message keys are added on start and reload without touching your edits. DyMarket checks Modrinth every six hours for a newer release and tells players with `dymarket.admin.alerts`; `updates.check: false` turns this off. Anonymous [bStats](https://bstats.org/plugin/bukkit/DyMarket/35262) statistics can be turned off with `metrics.enabled: false`.
 
@@ -262,7 +270,7 @@ Missing settings and message keys are added on start and reload without touching
 gradle clean build
 ```
 
-Gradle 9.1 with Java 21 or 25. The JAR is `build/libs/DyMarket-1.1.0-BETA.jar`. The 99 tests use JUnit and Mockito and are not part of the JAR. The estate module compiles against `libs/DyClaim-1.3.1.jar`, built from the DyClaim project.
+Gradle 9.1 with Java 21 or 25. The JAR is `build/libs/DyMarket-1.2.0-BETA.jar`. The 122 tests use JUnit and Mockito and are not part of the JAR. The estate module compiles against `libs/DyClaim-1.3.1.jar`, built from the DyClaim project.
 
 ## License
 
@@ -270,7 +278,7 @@ DyMarket Source-Available License 1.0, the same terms as DyClaim, DyRTP, DyHomes
 
 ## Get started
 
-1. Put `DyMarket-1.1.0-BETA.jar` in `plugins/` (with Vault, and DyClaim 1.3.1 or later for estate) and start the server.
+1. Put `DyMarket-1.2.0-BETA.jar` in `plugins/` (with Vault, and DyClaim 1.3.1 or later for estate) and start the server.
 2. Coming from EssentialsX or another Vault economy? Run `/dyma import essentials` or `/dyma import vault` once.
 3. Point your webstore's delivery command at `dymarket give {player} {amount} credits {transaction_id}`.
 4. Adjust `config.yml` (currencies, auction tax, estate rent) and run `/dyma reload`.
