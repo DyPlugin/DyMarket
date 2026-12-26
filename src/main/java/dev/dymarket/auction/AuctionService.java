@@ -3,6 +3,7 @@ package dev.dymarket.auction;
 import dev.dymarket.economy.Currency;
 import dev.dymarket.economy.CurrencyFormat;
 import dev.dymarket.economy.CurrencyRegistry;
+import dev.dymarket.economy.EconomyStore;
 import dev.dymarket.economy.RateLimiter;
 import dev.dymarket.economy.TransactionResult;
 
@@ -29,12 +30,16 @@ import java.util.logging.Logger;
  * DyMarket-IO; items are handed to players through {@link Platform#onPlayer}. A listing's status only changes while
  * holding the listing's monitor, and storage applies each change only when the stored status still matches, so
  * an item can be sold, cancelled or expired only once.
+ *
+ * <p>An item is always in one place on disk. When a listing ends, its item moves to a collection box in the same
+ * database transaction (for a sale also with the payment), and the box entry is deleted after the item is in the
+ * player's inventory. A stop or crash in between leaves the item in the box.
  */
 public final class AuctionService {
     public enum Result {
         OK, CURRENCY_NOT_ALLOWED, UNKNOWN_CURRENCY, PRICE_TOO_LOW, PRICE_TOO_HIGH, EMPTY_HAND, INVALID_AMOUNT, BLACKLISTED,
         LORE_BLOCKED, LIMIT_REACHED, CANCELLED, STORAGE_ERROR, NOT_FOUND, NOT_AVAILABLE, OWN_LISTING, NOT_OWNER,
-        RATE_LIMITED, PAYMENT_FAILED, EMPTY, INVENTORY_FULL, PRICE_CHANGED, FEE_FAILED
+        RATE_LIMITED, PAYMENT_FAILED, EMPTY, INVENTORY_FULL, PRICE_CHANGED, FEE_FAILED, UNREADABLE
     }
 
     /** What happened; {@code payment} is set for {@code PAYMENT_FAILED} and {@code FEE_FAILED}, the counts for the collection box and purge. */
@@ -58,19 +63,17 @@ public final class AuctionService {
 
         void insert(Listing listing) throws Exception;
 
-        /** Changes the stored status only when it is still {@code from}; false when it was not. */
-        boolean transition(String id, ListingStatus from, ListingStatus to, UUID buyer) throws Exception;
-
-        /** In one database transaction: ACTIVE to {@code to}, and the item into {@code owner}'s collection box. */
-        boolean transitionToCollect(String id, ListingStatus to, UUID owner, String reason, long timestamp) throws Exception;
+        /**
+         * In one database transaction: ACTIVE to {@code to}, and the item with its last price into {@code owner}'s
+         * collection box. Returns the box entry's id, or -1 when the listing was not active.
+         */
+        long transitionToCollect(String id, ListingStatus to, UUID owner, String reason, long timestamp) throws Exception;
 
         /**
-         * ACTIVE to SOLD with the buyer, also keeping the material and the sale time for {@code /ah prices}.
-         * Stores without that history just change the status.
+         * In one database transaction: ACTIVE to SOLD with the buyer, material and sale time (for {@code /ah prices}),
+         * and the item into the buyer's collection box. Returns the box entry's id, or -1 when it was not active.
          */
-        default boolean markSold(String id, UUID buyer, String material, long time) throws Exception {
-            return transition(id, ListingStatus.ACTIVE, ListingStatus.SOLD, buyer);
-        }
+        long sell(String id, UUID buyer, String material, long time) throws Exception;
 
         /** Recent sales of a material in a currency since {@code since}, newest first, at most {@code limit}. */
         default List<Sale> sales(String material, String currency, long since, int limit) throws Exception {
@@ -86,26 +89,26 @@ public final class AuctionService {
 
         int collectCount(UUID owner) throws Exception;
 
-        /** Deletes and returns one entry of the owner's box, or null when it is gone. */
-        CollectEntry takeCollect(long id, UUID owner) throws Exception;
+        /** One entry of the owner's box, or null when it is gone. */
+        CollectEntry collectEntry(long id, UUID owner) throws Exception;
 
-        /** Deletes and returns every entry of the owner's box, oldest first. */
-        List<CollectEntry> takeAllCollect(UUID owner) throws Exception;
+        /** Deletes an entry whose item was handed over; false when it was gone already. */
+        boolean deleteCollect(long id) throws Exception;
+
+        void collectReason(long id, String reason) throws Exception;
     }
 
-    /** Money for purchases (the economy core). Called on DyMarket-IO. */
+    /**
+     * Money for purchases (the economy core). Called on DyMarket-IO. The payment and {@code work} are stored in one
+     * database transaction; a refused payment does not run {@code work}, and an exception means nothing changed.
+     */
     public interface Bank {
-        /** Takes the full price from the buyer; {@code tax} is the part that leaves the economy. */
-        TransactionResult charge(UUID buyer, Currency currency, long price, long tax, String note);
+        /** The buyer pays {@code price}; the seller gets it minus {@code tax}, which leaves the economy. */
+        TransactionResult purchase(UUID buyer, UUID seller, Currency currency, long price, long tax, String note, EconomyStore.Work work)
+                throws Exception;
 
-        TransactionResult credit(UUID seller, Currency currency, long amount, String note);
-
-        TransactionResult refund(UUID buyer, Currency currency, long amount, String note);
-
-        /** Takes the listing fee from the seller; all of it leaves the economy. */
-        default TransactionResult fee(UUID seller, Currency currency, long amount, String note) {
-            return charge(seller, currency, amount, amount, note);
-        }
+        /** Takes the listing fee (may be 0) from the seller; all of it leaves the economy. */
+        TransactionResult fee(UUID seller, Currency currency, long amount, String note, EconomyStore.Work work) throws Exception;
     }
 
     /** Sales of one kind of item: how many, and the price per single item (lowest, average, highest) in minor units. */
@@ -116,6 +119,9 @@ public final class AuctionService {
     /** A sold listing for {@link #stats}: its price and how many items it held. */
     public record Sale(long price, int amount) { }
 
+    /** What became of an item that should go into an inventory; it was handed over only for {@code DONE}. */
+    public enum Given { DONE, FULL, UNREADABLE, GONE }
+
     /** Everything that needs the server: threads, inventories, messages and API events. */
     public interface Platform {
         void io(Runnable task);
@@ -123,11 +129,15 @@ public final class AuctionService {
         /** Runs on the player's own thread, or {@code offline} (on any thread) when the player is not online. */
         void onPlayer(UUID player, Runnable task, Runnable offline);
 
-        /** On the player's thread: adds the whole item, or nothing and returns false when it does not fit. */
-        boolean give(UUID player, byte[] item);
+        /** On the player's thread: adds the whole item or nothing. */
+        Given give(UUID player, byte[] item);
 
-        /** On the player's thread: adds the item and drops what does not fit at the player's feet. */
-        void giveOrDrop(UUID player, byte[] item);
+        /**
+         * On the player's thread, after items left or entered the inventory and before the database follows: writes the
+         * player's own file. Without it a server crash would bring back the inventory from the last autosave, with an
+         * item that is also on sale or without one that already left the box.
+         */
+        void save(UUID player);
 
         /** Tells a player something; with {@code keep}, an offline player is told on the next join. */
         void notify(UUID player, String key, Map<String, String> values, boolean keep);
@@ -159,15 +169,16 @@ public final class AuctionService {
     /**
      * A request to list the item in the seller's main hand. {@code take} runs on the seller's thread and removes
      * {@code amount} items from the hand, returning their bytes (null when the hand changed). {@code limit} below
-     * zero means no limit. {@code preview} is the item for API events.
+     * zero means no limit. {@code preview} is the item for API events. {@code contents} are the materials inside a
+     * shulker box or bundle when {@code auction.check-containers} is on.
      */
     public record SellRequest(UUID seller, String sellerName, String currency, long price, int amount, int handAmount,
                               String material, List<String> lore, int limit, int taxBasisPoints, Object preview,
-                              Supplier<byte[]> take, long fee) {
-        /** A request without a listing fee. */
+                              Supplier<byte[]> take, long fee, List<String> contents) {
+        /** A request without a listing fee and without items inside the item. */
         public SellRequest(UUID seller, String sellerName, String currency, long price, int amount, int handAmount, String material,
                            List<String> lore, int limit, int taxBasisPoints, Object preview, Supplier<byte[]> take) {
-            this(seller, sellerName, currency, price, amount, handAmount, material, lore, limit, taxBasisPoints, preview, take, 0);
+            this(seller, sellerName, currency, price, amount, handAmount, material, lore, limit, taxBasisPoints, preview, take, 0, List.of());
         }
     }
 
@@ -184,6 +195,12 @@ public final class AuctionService {
     private final Map<String, Listing> listings = new ConcurrentHashMap<>();
     /** Listings taken from a hand but not yet stored, so the limit counts them. */
     private final Map<UUID, AtomicInteger> pending = new ConcurrentHashMap<>();
+    /** Collection box entries on their way into an inventory or back on sale, so nobody can take them a second time. */
+    private final Set<Long> handing = ConcurrentHashMap.newKeySet();
+    /** Entries that were handed over but could not be deleted yet; they stay blocked until {@link #retry} deletes them. */
+    private final Set<Long> delivered = ConcurrentHashMap.newKeySet();
+    /** Items that belong into a collection box while storage refused them. */
+    private final Map<CollectEntry, Listing> homeless = new ConcurrentHashMap<>();
 
     public AuctionService(Storage storage, Bank bank, Platform platform, RateLimiter rateLimiter, Supplier<CurrencyRegistry> currencies,
                           LongSupplier clock, Logger logger) {
@@ -245,6 +262,7 @@ public final class AuctionService {
         if (request.price() < minPrice(currency)) return Result.PRICE_TOO_LOW;
         if (request.price() > maxPrice(currency)) return Result.PRICE_TOO_HIGH;
         if (current.blacklist().contains(request.material().toUpperCase(Locale.ROOT))) return Result.BLACKLISTED;
+        for (String inside : request.contents()) if (current.blacklist().contains(inside.toUpperCase(Locale.ROOT))) return Result.BLACKLISTED;
         for (String line : request.lore()) {
             String folded = line.toLowerCase(Locale.ROOT);
             for (String blocked : current.loreBlocks())
@@ -264,23 +282,49 @@ public final class AuctionService {
 
     /**
      * Lists the item in the seller's hand. Runs on the seller's thread: the item leaves the hand before anything is
-     * stored; if storing fails it is given back on the seller's thread.
+     * stored. The listing fee and the listing are stored together; when that fails the item goes back.
      */
     public void list(SellRequest request, Consumer<Outcome> done) {
-        Result problem = check(request);
-        if (problem != Result.OK) {
-            done.accept(Outcome.of(problem));
-            return;
-        }
-        if (!platform.callList(request)) {
-            done.accept(Outcome.of(Result.CANCELLED));
-            return;
-        }
+        if (!allowed(request, done)) return;
         byte[] item = request.take().get();
         if (item == null) {
             done.accept(Outcome.of(Result.EMPTY_HAND));
             return;
         }
+        platform.save(request.seller());
+        store(request, item, () -> { }, outcome -> {
+            if (!outcome.ok()) handBack(request.seller(), item, outcome.listing());
+            done.accept(outcome);
+        });
+    }
+
+    /**
+     * Puts an item from the seller's collection box back on sale. The fee, the new listing and the removal from the
+     * box are one database transaction, so the item is either in the box or on sale. {@code request.take} is not used.
+     */
+    public void relist(SellRequest request, CollectEntry entry, Consumer<Outcome> done) {
+        if (!allowed(request, done)) return;
+        if (!handing.add(entry.id())) {
+            done.accept(Outcome.of(Result.NOT_FOUND));
+            return;
+        }
+        store(request, entry.item(), () -> {
+            if (!storage.deleteCollect(entry.id())) throw new EconomyStore.Superseded("collection box entry " + entry.id() + " is gone");
+        }, outcome -> {
+            handing.remove(entry.id());
+            done.accept(outcome);
+        });
+    }
+
+    private boolean allowed(SellRequest request, Consumer<Outcome> done) {
+        Result problem = check(request);
+        if (problem == Result.OK && !platform.callList(request)) problem = Result.CANCELLED;
+        if (problem != Result.OK) done.accept(Outcome.of(problem));
+        return problem == Result.OK;
+    }
+
+    /** Takes the fee and stores the listing with {@code work}, then puts it on sale. The outcome comes on DyMarket-IO. */
+    private void store(SellRequest request, byte[] item, EconomyStore.Work work, Consumer<Outcome> done) {
         long now = clock.getAsLong();
         Listing listing = new Listing(newId(), request.seller(), request.sellerName(), item, request.amount(), request.price(),
                 request.currency(), now, now + settings.durationMillis(), request.taxBasisPoints(), ListingStatus.ACTIVE, null);
@@ -289,45 +333,49 @@ public final class AuctionService {
         waiting.incrementAndGet();
         Currency currency = currencies.get().get(request.currency());
         platform.io(() -> {
-            String feeNote = "auction fee " + listing.id();
-            if (request.fee() > 0) {
-                TransactionResult paid = bank.fee(request.seller(), currency, request.fee(), feeNote);
-                if (paid == null || !paid.success()) {
-                    waiting.decrementAndGet();
-                    listing.status(ListingStatus.CANCELLED);
-                    giveBack(request.seller(), item, listing);
-                    done.accept(new Outcome(Result.FEE_FAILED, listing, paid, 0, 0));
-                    return;
-                }
-            }
+            Outcome outcome;
             try {
-                storage.insert(listing);
-                listings.put(listing.id(), listing);
-                waiting.decrementAndGet();
-                done.accept(Outcome.of(Result.OK, listing));
+                TransactionResult paid = bank.fee(request.seller(), currency, request.fee(), "auction fee " + listing.id(), () -> {
+                    storage.insert(listing);
+                    work.run();
+                });
+                outcome = paid.success() ? Outcome.of(Result.OK, listing) : new Outcome(Result.FEE_FAILED, listing, paid, 0, 0);
+            } catch (EconomyStore.Superseded gone) {
+                outcome = Outcome.of(Result.NOT_FOUND, listing);
             } catch (Exception failure) {
-                waiting.decrementAndGet();
-                logger.log(Level.WARNING, "Could not store auction listing " + listing.id() + "; the item goes back to " + listing.sellerName(), failure);
-                listing.status(ListingStatus.CANCELLED);
-                if (request.fee() > 0) bank.refund(request.seller(), currency, request.fee(), feeNote + " refund");
-                giveBack(request.seller(), item, listing);
-                done.accept(Outcome.of(Result.STORAGE_ERROR, listing));
+                logger.log(Level.WARNING, "Could not store auction listing " + listing.id() + " of " + listing.sellerName(), failure);
+                outcome = Outcome.of(Result.STORAGE_ERROR, listing);
             }
+            if (outcome.ok()) listings.put(listing.id(), listing);
+            else listing.status(ListingStatus.CANCELLED);
+            waiting.decrementAndGet();
+            done.accept(outcome);
         });
     }
 
-    /** The item of a listing that never went on sale goes back to the seller's hand, or the collection box. */
-    private void giveBack(UUID seller, byte[] item, Listing listing) {
-        platform.onPlayer(seller, () -> platform.giveOrDrop(seller, item),
-                () -> platform.io(() -> toCollect(seller, item, CollectEntry.CANCELLED, listing)));
+    /** The item of a listing that never went on sale goes back to the seller, through the collection box. IO thread. */
+    private void handBack(UUID seller, byte[] item, Listing listing) {
+        CollectEntry entry = toCollect(seller, item, CollectEntry.CANCELLED, listing);
+        if (entry != null) {
+            handOver(entry, "auction.returned-collect", values(listing, currencies.get().get(listing.currency())));
+            return;
+        }
+        // The disk refuses writes: the hand is the only place left while the seller is online.
+        CollectEntry waiting = new CollectEntry(-1, seller, item, CollectEntry.CANCELLED, clock.getAsLong());
+        homeless.put(waiting, listing);
+        platform.onPlayer(seller, () -> {
+            if (homeless.remove(waiting) == null) return;
+            if (platform.give(seller, item) == Given.DONE) platform.save(seller);
+            else homeless.put(waiting, listing);
+        }, () -> { });
     }
 
     // ---- buying -----------------------------------------------------------------------------------------------
 
     /**
-     * Buys a listing. The status flips to SOLD under the listing's lock; storage, the charge and the seller's
-     * credit follow on DyMarket-IO. If the seller cannot be credited the buyer is refunded and the listing is
-     * active again. The item is handed over on the buyer's thread, or goes to the buyer's collection box.
+     * Buys a listing. The status flips to SOLD under the listing's lock. On DyMarket-IO the payment, the sale and the
+     * item's move to the buyer's collection box are stored in one database transaction; when any of it is refused
+     * nothing is stored and the listing is active again. Then the item is handed over on the buyer's thread.
      */
     public void buy(String id, UUID buyer, String buyerName, boolean bypassRateLimit, Consumer<Outcome> done) {
         buy(id, buyer, buyerName, bypassRateLimit, -1, done);
@@ -357,6 +405,10 @@ public final class AuctionService {
             done.accept(Outcome.of(Result.NOT_AVAILABLE, listing));
             return;
         }
+        if (listing.unreadable()) {
+            done.accept(Outcome.of(Result.UNREADABLE, listing));
+            return;
+        }
         if (!bypassRateLimit && !rateLimiter.tryAcquire(buyer, "ah-buy", settings.buyPerMinute())) {
             done.accept(Outcome.of(Result.RATE_LIMITED, listing));
             return;
@@ -382,72 +434,97 @@ public final class AuctionService {
     }
 
     private void settle(Listing listing, UUID buyer, String buyerName, Currency currency, Consumer<Outcome> done) {
+        long tax = Math.min(listing.tax(), listing.price());
+        long now = clock.getAsLong();
+        long[] box = {-1};
+        TransactionResult paid;
         try {
-            if (!storage.markSold(listing.id(), buyer, listing.material(), clock.getAsLong())) {
-                // Someone else changed it in storage; it is not for sale any more.
-                done.accept(Outcome.of(Result.NOT_AVAILABLE, listing));
-                return;
-            }
+            paid = bank.purchase(buyer, listing.seller(), currency, listing.price(), tax, "auction " + listing.id(), () -> {
+                box[0] = storage.sell(listing.id(), buyer, listing.material(), now);
+                if (box[0] < 0) throw new EconomyStore.Superseded("auction listing " + listing.id() + " is not active in storage");
+            });
+        } catch (EconomyStore.Superseded gone) {
+            // Someone else changed it in storage; it is not for sale any more.
+            done.accept(Outcome.of(Result.NOT_AVAILABLE, listing));
+            return;
         } catch (Exception failure) {
-            logger.log(Level.WARNING, "Could not mark auction listing " + listing.id() + " as sold", failure);
-            reactivate(listing, false);
+            logger.log(Level.WARNING, "Could not store the sale of auction listing " + listing.id() + "; nothing was charged", failure);
+            reactivate(listing);
             done.accept(Outcome.of(Result.STORAGE_ERROR, listing));
             return;
         }
-        String note = "auction " + listing.id();
-        long tax = Math.min(listing.tax(), listing.price());
-        TransactionResult charged = bank.charge(buyer, currency, listing.price(), tax, note);
-        if (!charged.success()) {
-            reactivate(listing, true);
-            done.accept(new Outcome(Result.PAYMENT_FAILED, listing, charged, 0, 0));
-            return;
-        }
-        long net = listing.price() - tax;
-        TransactionResult credited = net > 0 ? bank.credit(listing.seller(), currency, net, note) : charged;
-        if (!credited.success()) {
-            TransactionResult refunded = bank.refund(buyer, currency, listing.price(), note + " refund");
-            if (!refunded.success())
-                logger.severe("Auction " + listing.id() + ": the seller could not be credited and refunding " + buyer + " failed ("
-                        + refunded.status() + "); refund " + CurrencyFormat.format(currency, listing.price()) + " by hand.");
-            reactivate(listing, true);
-            done.accept(new Outcome(Result.PAYMENT_FAILED, listing, credited, 0, 0));
+        if (!paid.success()) {
+            reactivate(listing);
+            done.accept(new Outcome(Result.PAYMENT_FAILED, listing, paid, 0, 0));
             return;
         }
         done.accept(Outcome.of(Result.OK, listing));
         Map<String, String> values = values(listing, currency);
-        values.put("{net}", CurrencyFormat.format(currency, net));
+        values.put("{net}", CurrencyFormat.format(currency, listing.price() - tax));
         values.put("{seller}", listing.sellerName());
         values.put("{player}", buyerName == null ? buyer.toString().substring(0, 8) : buyerName);
         platform.notify(listing.seller(), "auction.sold", values, true);
         if (settings.broadcastSales()) platform.broadcast("auction.sold-broadcast", values);
-        deliver(buyer, listing, values);
+        handOver(new CollectEntry(box[0], buyer, listing.item(), CollectEntry.PURCHASE, now), "auction.delivered-collect", values);
     }
 
-    /** Hands the bought item over on the buyer's thread; a full inventory or an absent buyer uses the collection box. */
-    private void deliver(UUID buyer, Listing listing, Map<String, String> values) {
-        platform.onPlayer(buyer, () -> {
-            if (platform.give(buyer, listing.item())) return;
+    /**
+     * Moves an item from the collection box into the owner's inventory. It is deleted from the box after the player
+     * has it. When it does not fit or the player is away it stays there and {@code noticeKey} tells them.
+     */
+    private void handOver(CollectEntry entry, String noticeKey, Map<String, String> values) {
+        if (!handing.add(entry.id())) return;
+        platform.onPlayer(entry.owner(), () -> {
+            Given given = platform.give(entry.owner(), entry.item());
+            if (given == Given.DONE) platform.save(entry.owner());
             platform.io(() -> {
-                if (toCollect(buyer, listing.item(), CollectEntry.FULL_INVENTORY, listing))
-                    platform.notify(buyer, "auction.delivered-collect", values, true);
+                if (given == Given.DONE) {
+                    handedOver(entry.id());
+                    return;
+                }
+                if (given == Given.FULL && entry.reason().equals(CollectEntry.PURCHASE)) reason(entry.id(), CollectEntry.FULL_INVENTORY);
+                handing.remove(entry.id());
+                platform.notify(entry.owner(), given == Given.UNREADABLE ? "auction.unreadable-kept" : noticeKey, values, true);
             });
         }, () -> platform.io(() -> {
-            if (toCollect(buyer, listing.item(), CollectEntry.PURCHASE, listing))
-                platform.notify(buyer, "auction.delivered-collect", values, true);
+            handing.remove(entry.id());
+            platform.notify(entry.owner(), noticeKey, values, true);
         }));
     }
 
-    /** Puts a listing back on sale (in storage too when it was already marked sold there). */
-    private void reactivate(Listing listing, boolean stored) {
-        if (stored) {
-            try {
-                if (!storage.transition(listing.id(), ListingStatus.SOLD, ListingStatus.ACTIVE, null))
-                    logger.warning("Auction listing " + listing.id() + " was not marked sold any more while putting it back on sale.");
-            } catch (Exception failure) {
-                logger.log(Level.SEVERE, "Auction listing " + listing.id() + " could not be put back on sale in storage", failure);
-                return;
-            }
+    private void reason(long id, String reason) {
+        try {
+            storage.collectReason(id, reason);
+        } catch (Exception failure) {
+            logger.log(Level.WARNING, "Could not update a collection box entry", failure);
         }
+    }
+
+    /** Deletes a box entry whose item the player has. When that fails the entry stays blocked and is deleted later. IO thread. */
+    private void handedOver(long id) {
+        try {
+            storage.deleteCollect(id);
+            delivered.remove(id);
+            handing.remove(id);
+        } catch (Exception failure) {
+            delivered.add(id);
+            logger.log(Level.WARNING, "Could not delete collection box entry " + id + " after its item was handed over (will retry)", failure);
+        }
+    }
+
+    /** Finishes what storage refused earlier: deletes handed-over entries and stores items without a place. IO thread. */
+    public void retry() {
+        for (Long id : List.copyOf(delivered)) handedOver(id);
+        for (Map.Entry<CollectEntry, Listing> entry : Map.copyOf(homeless).entrySet()) {
+            CollectEntry item = entry.getKey();
+            if (!homeless.remove(item, entry.getValue())) continue;
+            if (toCollect(item.owner(), item.item(), item.reason(), entry.getValue()) == null) homeless.put(item, entry.getValue());
+            else platform.notify(item.owner(), "auction.returned-collect", values(entry.getValue(), currencies.get().get(entry.getValue().currency())), true);
+        }
+    }
+
+    /** Puts a listing back on sale in memory; in storage it never left. */
+    private void reactivate(Listing listing) {
         synchronized (listing) {
             listing.status(ListingStatus.ACTIVE);
             listing.buyer(null);
@@ -480,27 +557,22 @@ public final class AuctionService {
             return;
         }
         platform.io(() -> {
+            long box, now = clock.getAsLong();
             try {
-                if (!storage.transition(listing.id(), ListingStatus.ACTIVE, ListingStatus.CANCELLED, null)) {
-                    done.accept(Outcome.of(Result.NOT_AVAILABLE, listing));
-                    return;
-                }
+                box = storage.transitionToCollect(listing.id(), ListingStatus.CANCELLED, listing.seller(), CollectEntry.CANCELLED, now);
             } catch (Exception failure) {
                 logger.log(Level.WARNING, "Could not cancel auction listing " + listing.id(), failure);
-                reactivate(listing, false);
+                reactivate(listing);
                 done.accept(Outcome.of(Result.STORAGE_ERROR, listing));
                 return;
             }
+            if (box < 0) {
+                done.accept(Outcome.of(Result.NOT_AVAILABLE, listing));
+                return;
+            }
             done.accept(Outcome.of(Result.OK, listing));
-            UUID seller = listing.seller();
-            Map<String, String> values = values(listing, currencies.get().get(listing.currency()));
-            Runnable toBox = () -> platform.io(() -> {
-                if (toCollect(seller, listing.item(), CollectEntry.CANCELLED, listing))
-                    platform.notify(seller, "auction.returned-collect", values, true);
-            });
-            platform.onPlayer(seller, () -> {
-                if (!platform.give(seller, listing.item())) toBox.run();
-            }, toBox);
+            handOver(new CollectEntry(box, listing.seller(), listing.item(), CollectEntry.CANCELLED, now), "auction.returned-collect",
+                    values(listing, currencies.get().get(listing.currency())));
         });
     }
 
@@ -587,6 +659,7 @@ public final class AuctionService {
 
     /** Moves every listing past its expiry time to the seller's collection box. Runs on DyMarket-IO. */
     public int sweep() {
+        retry();
         long now = clock.getAsLong();
         int expired = 0;
         for (Listing listing : active()) {
@@ -612,28 +685,28 @@ public final class AuctionService {
     /** Stores the change and the collection-box entry together; on failure the listing is active again. IO thread. */
     private boolean retire(Listing listing, ListingStatus status, String reason, String noticeKey) {
         try {
-            if (!storage.transitionToCollect(listing.id(), status, listing.seller(), reason, clock.getAsLong())) {
+            if (storage.transitionToCollect(listing.id(), status, listing.seller(), reason, clock.getAsLong()) < 0) {
                 logger.warning("Auction listing " + listing.id() + " was no longer active in storage.");
                 return false;
             }
         } catch (Exception failure) {
             logger.log(Level.WARNING, "Could not move auction listing " + listing.id() + " to the collection box", failure);
-            reactivate(listing, false);
+            reactivate(listing);
             return false;
         }
         platform.notify(listing.seller(), noticeKey, values(listing, currencies.get().get(listing.currency())), true);
         return true;
     }
 
-    /** Adds an item to a collection box; logs loudly when even that fails, naming the listing that still holds it. */
-    private boolean toCollect(UUID owner, byte[] item, String reason, Listing listing) {
+    /** Adds an item to a collection box; null when storage refused it. IO thread. */
+    private CollectEntry toCollect(UUID owner, byte[] item, String reason, Listing listing) {
+        long now = clock.getAsLong();
         try {
-            storage.addCollect(owner, item, reason, clock.getAsLong());
-            return true;
+            return new CollectEntry(storage.addCollect(owner, item, reason, now), owner, item, reason, now);
         } catch (Exception failure) {
-            logger.log(Level.SEVERE, "Could not put the item of auction listing " + listing.id() + " into the collection box of " + owner
-                    + "; the item is still stored with that listing", failure);
-            return false;
+            logger.log(Level.SEVERE, "Could not put the item of auction listing " + listing.id() + " (" + label(listing) + ") into the collection box of "
+                    + owner + " (will retry)", failure);
+            return null;
         }
     }
 
@@ -643,7 +716,9 @@ public final class AuctionService {
     public void collectBox(UUID owner, Consumer<List<CollectEntry>> done) {
         platform.io(() -> {
             try {
-                done.accept(storage.collectBox(owner));
+                List<CollectEntry> entries = new ArrayList<>(storage.collectBox(owner));
+                entries.removeIf(entry -> handing.contains(entry.id()));
+                done.accept(entries);
             } catch (Exception failure) {
                 logger.log(Level.WARNING, "Could not read a collection box", failure);
                 done.accept(null);
@@ -667,61 +742,60 @@ public final class AuctionService {
         platform.io(() -> {
             CollectEntry entry;
             try {
-                entry = storage.takeCollect(entryId, player);
+                entry = storage.collectEntry(entryId, player);
             } catch (Exception failure) {
-                logger.log(Level.WARNING, "Could not take from a collection box", failure);
+                logger.log(Level.WARNING, "Could not read a collection box", failure);
                 done.accept(Outcome.of(Result.STORAGE_ERROR));
                 return;
             }
-            if (entry == null) {
+            if (entry == null || !handing.add(entryId)) {
                 done.accept(Outcome.of(Result.NOT_FOUND));
                 return;
             }
-            platform.onPlayer(player, () -> {
-                if (platform.give(player, entry.item())) {
-                    done.accept(new Outcome(Result.OK, null, null, 1, 0));
-                    return;
-                }
-                platform.io(() -> putBack(entry));
-                done.accept(new Outcome(Result.INVENTORY_FULL, null, null, 0, 1));
-            }, () -> platform.io(() -> putBack(entry)));
+            take(player, List.of(entry), done);
         });
     }
 
-    /** Takes as much of the player's box as fits; the rest goes back. {@code count} given, {@code remaining} kept. */
+    /** Takes as much of the player's box as fits; the rest stays. {@code count} given, {@code remaining} kept. */
     public void collectAll(UUID player, Consumer<Outcome> done) {
         platform.io(() -> {
             List<CollectEntry> entries;
             try {
-                entries = storage.takeAllCollect(player);
+                entries = new ArrayList<>(storage.collectBox(player));
             } catch (Exception failure) {
-                logger.log(Level.WARNING, "Could not take from a collection box", failure);
+                logger.log(Level.WARNING, "Could not read a collection box", failure);
                 done.accept(Outcome.of(Result.STORAGE_ERROR));
                 return;
             }
+            entries.removeIf(entry -> !handing.add(entry.id()));
             if (entries.isEmpty()) {
                 done.accept(Outcome.of(Result.EMPTY));
                 return;
             }
-            platform.onPlayer(player, () -> {
-                int given = 0;
-                List<CollectEntry> left = new ArrayList<>();
-                for (CollectEntry entry : entries) {
-                    if (platform.give(player, entry.item())) given++;
-                    else left.add(entry);
-                }
-                if (!left.isEmpty()) platform.io(() -> left.forEach(this::putBack));
-                done.accept(new Outcome(given > 0 ? Result.OK : Result.INVENTORY_FULL, null, null, given, left.size()));
-            }, () -> platform.io(() -> entries.forEach(this::putBack)));
+            take(player, entries, done);
         });
     }
 
-    private void putBack(CollectEntry entry) {
-        try {
-            storage.addCollect(entry.owner(), entry.item(), entry.reason(), entry.timestamp());
-        } catch (Exception failure) {
-            logger.log(Level.SEVERE, "Could not put an item back into the collection box of " + entry.owner(), failure);
-        }
+    /** Hands entries over on the player's thread; the box forgets only what the player got. */
+    private void take(UUID player, List<CollectEntry> entries, Consumer<Outcome> done) {
+        platform.onPlayer(player, () -> {
+            List<Long> given = new ArrayList<>(), left = new ArrayList<>();
+            boolean full = false;
+            for (CollectEntry entry : entries) {
+                Given result = platform.give(player, entry.item());
+                if (result == Given.DONE) given.add(entry.id());
+                else left.add(entry.id());
+                full |= result == Given.FULL;
+            }
+            if (!given.isEmpty()) platform.save(player);
+            boolean noRoom = full;
+            platform.io(() -> {
+                given.forEach(this::handedOver);
+                left.forEach(handing::remove);
+                Result result = !given.isEmpty() ? Result.OK : noRoom ? Result.INVENTORY_FULL : Result.UNREADABLE;
+                done.accept(new Outcome(result, null, null, given.size(), left.size()));
+            });
+        }, () -> entries.forEach(entry -> handing.remove(entry.id())));
     }
 
     // ---- price history ----------------------------------------------------------------------------------------

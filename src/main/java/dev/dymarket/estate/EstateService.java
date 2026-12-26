@@ -3,6 +3,7 @@ package dev.dymarket.estate;
 import dev.dymarket.economy.Currency;
 import dev.dymarket.economy.CurrencyFormat;
 import dev.dymarket.economy.CurrencyRegistry;
+import dev.dymarket.economy.EconomyStore;
 import dev.dymarket.economy.TransactionKind;
 import dev.dymarket.economy.TransactionResult;
 
@@ -81,6 +82,20 @@ public final class EstateService {
 
         void insertListing(EstateListing listing) throws Exception;
 
+        /** One listing in any status, or null. */
+        EstateListing findListing(String id) throws Exception;
+
+        /** Remembers a sale or lease start that was paid and is not finished yet. */
+        void insertDeal(Deal deal) throws Exception;
+
+        /** Forgets a finished or undone deal; false when it was gone already. */
+        boolean deleteDeal(String listingId) throws Exception;
+
+        List<Deal> deals() throws Exception;
+
+        /** Starts the next paid period only while the lease is open and not evicted; false otherwise. */
+        boolean renewLease(String id, long paidUntil) throws Exception;
+
         /** Changes the stored status only when it is still {@code from}; false when it was not. */
         boolean transitionListing(String id, EstateListing.Status from, EstateListing.Status to) throws Exception;
 
@@ -88,25 +103,41 @@ public final class EstateService {
 
         /** Writes the lease's paid-until time, auto-renew and eviction flags and status. */
         void updateLease(Lease lease) throws Exception;
+
+        void endLease(String id) throws Exception;
     }
 
-    /** Money (the economy core). Called on DyMarket-IO. */
+    /**
+     * A paid sale or lease start whose claims are still being changed. It is stored with the payment and removed with
+     * the owner's pay or the buyer's refund, so a stop or crash in between is settled by {@link #check}.
+     */
+    public record Deal(String listingId, EstateListing.Type type, UUID buyer, String buyerName, long price, long tax, String currency, long timestamp) { }
+
+    /**
+     * Money (the economy core). Called on DyMarket-IO. The payment and {@code work} are stored in one database
+     * transaction; a refused payment does not run {@code work}, and an exception means nothing changed.
+     */
     public interface Bank {
         /** Takes the full price from the payer; {@code tax} is the part that leaves the economy. */
-        TransactionResult charge(UUID payer, Currency currency, long price, long tax, TransactionKind kind, String note);
+        TransactionResult charge(UUID payer, Currency currency, long price, long tax, TransactionKind kind, String note, EconomyStore.Work work)
+                throws Exception;
 
-        TransactionResult credit(UUID receiver, Currency currency, long amount, TransactionKind kind, String note);
+        /** Pays the owner of a finished deal; {@code amount} may be 0. */
+        TransactionResult credit(UUID receiver, Currency currency, long amount, TransactionKind kind, String note, EconomyStore.Work work)
+                throws Exception;
 
-        /** Gives money back that this module took a moment ago (a failed sale or lease). */
-        TransactionResult refund(UUID receiver, Currency currency, long amount, String note);
+        /** Gives money back that this module took (a failed sale or lease). The maximum balance does not stop it. */
+        TransactionResult refund(UUID receiver, Currency currency, long amount, String note, EconomyStore.Work work) throws Exception;
 
-        long balance(UUID player, Currency currency);
+        /** The next rent: the tenant pays {@code price} and the owner gets it minus {@code tax}, in one step. */
+        TransactionResult rent(UUID tenant, UUID owner, Currency currency, long price, long tax, String note, EconomyStore.Work work) throws Exception;
 
         /**
-         * Moves {@code amount} from the owner to the tenant as a refund; when the owner has less, moves what the owner
-         * has. Returns the amount moved (0 when nothing could be moved).
+         * Moves {@code amount} (may be 0) from the owner to the tenant as a refund. With {@code partly} an owner who has
+         * less pays what there is; without it the payment is refused then.
          */
-        long refundFromOwner(UUID owner, UUID tenant, Currency currency, long amount, String note);
+        TransactionResult refundFromOwner(UUID owner, UUID tenant, Currency currency, long amount, boolean partly, String note, EconomyStore.Work work)
+                throws Exception;
     }
 
     /** Everything that needs the server: threads, messages and API events. */
@@ -158,6 +189,10 @@ public final class EstateService {
     private volatile Settings settings = Settings.defaults();
     private final Map<String, EstateListing> listings = new ConcurrentHashMap<>();
     private final Map<String, Lease> leases = new ConcurrentHashMap<>();
+    /** Listings whose sale or lease start is running now (the stored {@link Deal} belongs to this run). */
+    private final Set<String> dealing = ConcurrentHashMap.newKeySet();
+    /** Ended or changed leases storage refused to save; tried again by {@link #check}. */
+    private final Set<Lease> unsaved = ConcurrentHashMap.newKeySet();
     /** Held while checking that chunks are free and reserving them for a new listing. */
     private final Object listLock = new Object();
 
@@ -384,9 +419,10 @@ public final class EstateService {
     // ---- buying -------------------------------------------------------------------------------------------------
 
     /**
-     * Buys a sale listing: the buyer pays, every claim is transferred to the buyer on its region thread, then the
-     * owner receives the price minus tax. If any transfer fails, the claims already moved go back to the owner, the
-     * buyer gets the full price back and the listing is cancelled.
+     * Buys a sale listing in three steps. The buyer pays, and the sale is stored with the payment as an open
+     * {@link Deal}. Every claim is transferred to the buyer on its region thread. Then the owner receives the price
+     * minus tax and the deal is closed. If a transfer fails, the claims already moved go back to the owner, the buyer
+     * gets the full price back and the listing is cancelled.
      */
     public void buy(String id, UUID buyer, String buyerName, Consumer<Outcome> done) {
         EstateListing listing = get(id);
@@ -395,7 +431,6 @@ public final class EstateService {
             done.accept(Outcome.of(problem, listing));
             return;
         }
-        Currency currency = currencies.get().get(listing.currency());
         if (!platform.callSale(listing, buyer)) {
             done.accept(Outcome.of(Result.CANCELLED, listing));
             return;
@@ -405,76 +440,173 @@ public final class EstateService {
             return;
         }
         platform.io(() -> {
-            if (!storeFlip(listing, EstateListing.Status.ACTIVE, EstateListing.Status.SOLD, done)) return;
-            String note = "estate " + listing.id();
-            long tax = Math.min(listing.tax(), listing.price());
-            TransactionResult charged = bank.charge(buyer, currency, listing.price(), tax, TransactionKind.ESTATE_SALE, note);
-            if (!charged.success()) {
-                reopen(listing, EstateListing.Status.SOLD);
-                done.accept(new Outcome(Result.PAYMENT_FAILED, listing, null, charged, 0));
-                return;
-            }
+            Deal deal = open(listing, buyer, buyerName, EstateListing.Status.SOLD, done);
+            if (deal == null) return;
             UUID owner = listing.owner();
-            String ownerName = listing.ownerName();
-            List<ClaimBridge.ClaimInfo> moved = new ArrayList<>();
             each(listing.world(), listing.chunks(), chunk -> chunk, chunk -> {
                 ClaimBridge.ClaimInfo info = claims.claimAt(listing.world(), chunk.x(), chunk.z());
-                if (info == null || !owner.equals(info.owner())) return false;
-                if (!claims.transfer(info.id(), buyer, buyerName)) return false;
-                moved.add(info);
-                return true;
+                return info != null && owner.equals(info.owner()) && claims.transfer(info.id(), buyer, buyerName);
             }, failed -> {
                 if (failed >= 0) {
                     logger.warning("Estate sale " + listing.id() + ": the claim at chunk " + listing.chunks().get(failed) + " in "
                             + listing.world() + " could not be transferred to " + buyerName + "; undoing the sale.");
-                    undoSale(listing, buyer, owner, ownerName, moved, currency, note, () ->
-                            done.accept(Outcome.of(Result.CLAIM_FAILED, listing)));
+                    undoSale(listing, deal, () -> done.accept(Outcome.of(Result.CLAIM_FAILED, listing)));
                     return;
                 }
-                platform.io(() -> {
-                    long net = listing.price() - tax;
-                    TransactionResult credited = net > 0 ? bank.credit(owner, currency, net, TransactionKind.ESTATE_SALE, note) : charged;
-                    if (!credited.success()) {
-                        logger.warning("Estate sale " + listing.id() + ": the owner could not be paid (" + credited.status() + "); undoing the sale.");
-                        undoSale(listing, buyer, owner, ownerName, moved, currency, note, () ->
-                                done.accept(new Outcome(Result.PAYMENT_FAILED, listing, null, credited, 0)));
-                        return;
-                    }
-                    Map<String, String> values = values(listing, currency);
-                    values.put("{net}", CurrencyFormat.format(currency, net));
-                    values.put("{buyer}", name(buyerName, buyer));
-                    platform.notify(owner, "estate.sold-notice", values, true);
-                    done.accept(Outcome.of(Result.OK, listing));
-                });
+                platform.io(() -> paySale(listing, deal, done));
             });
         });
     }
 
-    /** Transfers moved claims back to the owner, refunds the buyer and cancels the listing, then runs {@code after}. */
-    private void undoSale(EstateListing listing, UUID buyer, UUID owner, String ownerName, List<ClaimBridge.ClaimInfo> moved,
-                          Currency currency, String note, Runnable after) {
-        each(listing.world(), moved, ClaimBridge.ClaimInfo::chunk, info -> {
-            if (!claims.transfer(info.id(), owner, ownerName))
+    /** Charges the buyer or tenant and stores the new listing status and the open deal with the payment. IO thread. */
+    private Deal open(EstateListing listing, UUID buyer, String buyerName, EstateListing.Status status, Consumer<Outcome> done) {
+        Currency currency = currencies.get().get(listing.currency());
+        boolean sale = listing.type() == EstateListing.Type.SALE;
+        Deal deal = new Deal(listing.id(), listing.type(), buyer, buyerName, listing.price(), Math.min(listing.tax(), listing.price()),
+                listing.currency(), clock.getAsLong());
+        dealing.add(listing.id());
+        Outcome refused;
+        try {
+            TransactionResult charged = bank.charge(buyer, currency, deal.price(), deal.tax(),
+                    sale ? TransactionKind.ESTATE_SALE : TransactionKind.ESTATE_RENT, note(deal), () -> {
+                        if (!storage.transitionListing(listing.id(), EstateListing.Status.ACTIVE, status))
+                            throw new EconomyStore.Superseded("estate listing " + listing.id() + " is not active in storage");
+                        storage.insertDeal(deal);
+                    });
+            if (charged.success()) return deal;
+            restore(listing, status, EstateListing.Status.ACTIVE);
+            refused = new Outcome(Result.PAYMENT_FAILED, listing, null, charged, 0);
+        } catch (EconomyStore.Superseded gone) {
+            logger.warning(gone.getMessage());
+            refused = Outcome.of(Result.NOT_AVAILABLE, listing);
+        } catch (Exception failure) {
+            logger.log(Level.WARNING, "Could not store the deal of estate listing " + listing.id() + "; nothing was charged", failure);
+            restore(listing, status, EstateListing.Status.ACTIVE);
+            refused = Outcome.of(Result.STORAGE_ERROR, listing);
+        }
+        dealing.remove(listing.id());
+        done.accept(refused);
+        return null;
+    }
+
+    private static String note(Deal deal) {
+        return (deal.type() == EstateListing.Type.SALE ? "estate " : "estate lease ") + deal.listingId();
+    }
+
+    /** Every claim is with the buyer: pays the owner and closes the deal. IO thread. */
+    private void paySale(EstateListing listing, Deal deal, Consumer<Outcome> done) {
+        Currency currency = currencies.get().get(deal.currency());
+        long net = deal.price() - deal.tax();
+        TransactionResult credited;
+        try {
+            credited = bank.credit(listing.owner(), currency, net, TransactionKind.ESTATE_SALE, note(deal), () -> close(deal));
+        } catch (Exception failure) {
+            // The deal stays stored: the next check pays the owner. The buyer has the claims already.
+            logger.log(Level.WARNING, "Estate sale " + listing.id() + ": paying the owner could not be stored (will retry)", failure);
+            dealing.remove(listing.id());
+            done.accept(Outcome.of(Result.OK, listing));
+            return;
+        }
+        if (!credited.success()) {
+            logger.warning("Estate sale " + listing.id() + ": the owner could not be paid (" + credited.status() + "); undoing the sale.");
+            undoSale(listing, deal, () -> done.accept(new Outcome(Result.PAYMENT_FAILED, listing, null, credited, 0)));
+            return;
+        }
+        dealing.remove(listing.id());
+        Map<String, String> values = values(listing, currency);
+        values.put("{net}", CurrencyFormat.format(currency, net));
+        values.put("{buyer}", name(deal.buyerName(), deal.buyer()));
+        platform.notify(listing.owner(), "estate.sold-notice", values, true);
+        done.accept(Outcome.of(Result.OK, listing));
+    }
+
+    private void close(Deal deal) throws Exception {
+        if (!storage.deleteDeal(deal.listingId())) throw new EconomyStore.Superseded("estate deal " + deal.listingId() + " was settled already");
+    }
+
+    /** Transfers claims the buyer already has back to the owner, refunds the buyer and cancels the listing, then runs {@code after}. */
+    private void undoSale(EstateListing listing, Deal deal, Runnable after) {
+        each(listing.world(), listing.chunks(), chunk -> chunk, chunk -> {
+            ClaimBridge.ClaimInfo info = claims.claimAt(listing.world(), chunk.x(), chunk.z());
+            if (info != null && deal.buyer().equals(info.owner()) && !claims.transfer(info.id(), listing.owner(), listing.ownerName()))
                 logger.severe("Estate sale " + listing.id() + ": claim " + info.id() + " at chunk " + info.chunk() + " in " + info.world()
-                        + " could not be given back to " + ownerName + "; transfer it by hand.");
+                        + " could not be given back to " + listing.ownerName() + "; transfer it by hand.");
             return true;
-        }, ignored -> platform.io(() -> {
-            TransactionResult refunded = bank.refund(buyer, currency, listing.price(), note + " refund");
-            if (!refunded.success())
-                logger.severe("Estate sale " + listing.id() + ": refunding " + buyer + " failed (" + refunded.status() + "); refund "
-                        + CurrencyFormat.format(currency, listing.price()) + " by hand.");
-            close(listing, EstateListing.Status.SOLD, EstateListing.Status.CANCELLED);
-            platform.notify(owner, "estate.listing-failed-notice", values(listing, currency), true);
-            after.run();
-        }));
+        }, ignored -> platform.io(() -> refund(listing, deal, EstateListing.Status.SOLD, after)));
+    }
+
+    /** Gives the buyer or tenant the whole price back, closes the deal and cancels the listing. IO thread. */
+    private void refund(EstateListing listing, Deal deal, EstateListing.Status from, Runnable after) {
+        Currency currency = currencies.get().get(deal.currency());
+        try {
+            TransactionResult refunded = bank.refund(deal.buyer(), currency, deal.price(), note(deal) + " refund", () -> {
+                close(deal);
+                storage.transitionListing(listing.id(), from, EstateListing.Status.CANCELLED);
+            });
+            if (refunded.success()) {
+                flip(listing, from, EstateListing.Status.CANCELLED);
+                platform.notify(listing.owner(), "estate.listing-failed-notice", values(listing, currency), true);
+            } else {
+                logger.warning("Estate deal " + listing.id() + ": the refund to " + deal.buyer() + " was refused (" + refunded.status() + "; will retry).");
+            }
+        } catch (EconomyStore.Superseded settled) {
+            logger.warning(settled.getMessage());
+        } catch (Exception failure) {
+            logger.log(Level.WARNING, "Estate deal " + listing.id() + ": the refund to " + deal.buyer() + " could not be stored (will retry)", failure);
+        }
+        dealing.remove(listing.id());
+        after.run();
+    }
+
+    /**
+     * Settles deals an earlier run left open (the server stopped between the payment and its end) or storage refused
+     * to finish. A sale whose claims are all with the buyer pays the owner; every other deal is undone and refunded.
+     */
+    private void settleOpenDeals() {
+        List<Deal> open;
+        try {
+            open = storage.deals();
+        } catch (Exception failure) {
+            logger.log(Level.WARNING, "Could not read open estate deals", failure);
+            return;
+        }
+        for (Deal deal : open) {
+            if (currencies.get().get(deal.currency()) == null || !dealing.add(deal.listingId())) continue;
+            EstateListing stored;
+            try {
+                stored = listings.containsKey(deal.listingId()) ? listings.get(deal.listingId()) : storage.findListing(deal.listingId());
+            } catch (Exception failure) {
+                logger.log(Level.WARNING, "Could not read estate listing " + deal.listingId(), failure);
+                dealing.remove(deal.listingId());
+                continue;
+            }
+            if (stored == null) {
+                logger.severe("Estate deal " + deal.listingId() + " has no listing; settle it by hand.");
+                continue;
+            }
+            EstateListing listing = stored;
+            Runnable end = () -> logger.info("Estate deal " + deal.listingId() + " of " + name(deal.buyerName(), deal.buyer())
+                    + " was still open and is settled now.");
+            if (deal.type() == EstateListing.Type.SALE) {
+                boolean all = true;
+                for (ChunkPos chunk : listing.chunks()) {
+                    ClaimBridge.ClaimInfo info = claims.claimAt(listing.world(), chunk.x(), chunk.z());
+                    all &= info != null && deal.buyer().equals(info.owner());
+                }
+                if (all) paySale(listing, deal, outcome -> end.run());
+                else undoSale(listing, deal, end);
+            } else {
+                undoLease(listing, deal, listing.chunks(), end);
+            }
+        }
     }
 
     // ---- leasing ------------------------------------------------------------------------------------------------
 
     /**
-     * Rents a listing: the tenant pays the first period, every claim gets timed trust for the tenant (until the end
-     * of the period plus the grace time), then the owner receives the rent minus tax. On any failure the trust is
-     * taken back, the tenant refunded and the listing cancelled.
+     * Rents a listing in three steps, like {@link #buy}: the tenant pays the first period, every claim gets timed trust
+     * for the tenant (until the end of the period plus the grace time), then the lease is stored together with the
+     * owner's rent minus tax. On any failure the trust is taken back, the tenant refunded and the listing cancelled.
      */
     public void lease(String id, UUID tenant, String tenantName, Consumer<Outcome> done) {
         EstateListing listing = get(id);
@@ -483,7 +615,6 @@ public final class EstateService {
             done.accept(Outcome.of(problem, listing));
             return;
         }
-        Currency currency = currencies.get().get(listing.currency());
         if (!platform.callLeaseStart(listing, tenant)) {
             done.accept(Outcome.of(Result.CANCELLED, listing));
             return;
@@ -493,82 +624,64 @@ public final class EstateService {
             return;
         }
         platform.io(() -> {
-            if (!storeFlip(listing, EstateListing.Status.ACTIVE, EstateListing.Status.LEASED, done)) return;
-            String note = "estate lease " + listing.id();
-            long tax = Math.min(listing.tax(), listing.price());
-            TransactionResult charged = bank.charge(tenant, currency, listing.price(), tax, TransactionKind.ESTATE_RENT, note);
-            if (!charged.success()) {
-                reopen(listing, EstateListing.Status.LEASED);
-                done.accept(new Outcome(Result.PAYMENT_FAILED, listing, null, charged, 0));
-                return;
-            }
+            Deal deal = open(listing, tenant, tenantName, EstateListing.Status.LEASED, done);
+            if (deal == null) return;
             long now = clock.getAsLong();
             Lease lease = new Lease(newId(), listing.id(), listing.owner(), listing.ownerName(), tenant, tenantName, listing.world(),
                     listing.chunks(), listing.price(), listing.currency(), listing.days(), now, now + listing.days() * DAY, true, false,
                     listing.taxBasisPoints(), Lease.Status.ACTIVE);
             Set<String> rights = settings.rights();
             long trustUntil = lease.paidUntil() + settings.graceMillis();
-            List<ClaimBridge.ClaimInfo> trusted = new ArrayList<>();
             each(listing.world(), listing.chunks(), chunk -> chunk, chunk -> {
                 ClaimBridge.ClaimInfo info = claims.claimAt(listing.world(), chunk.x(), chunk.z());
-                if (info == null || !listing.owner().equals(info.owner())) return false;
-                if (!claims.setTrust(info.id(), tenant, rights, trustUntil)) return false;
-                trusted.add(info);
-                return true;
+                return info != null && listing.owner().equals(info.owner()) && claims.setTrust(info.id(), tenant, rights, trustUntil);
             }, failed -> {
                 if (failed >= 0) {
                     logger.warning("Estate lease of " + listing.id() + ": the claim at chunk " + listing.chunks().get(failed) + " in "
                             + listing.world() + " could not trust " + tenantName + "; undoing the lease.");
-                    undoLease(listing, null, tenant, trusted, currency, note, () -> done.accept(Outcome.of(Result.CLAIM_FAILED, listing)));
+                    undoLease(listing, deal, listing.chunks().subList(0, failed), () -> done.accept(Outcome.of(Result.CLAIM_FAILED, listing)));
                     return;
                 }
-                platform.io(() -> {
-                    try {
-                        storage.insertLease(lease);
-                    } catch (Exception failure) {
-                        logger.log(Level.WARNING, "Could not store the lease of estate listing " + listing.id() + "; undoing it", failure);
-                        undoLease(listing, null, tenant, trusted, currency, note, () -> done.accept(Outcome.of(Result.STORAGE_ERROR, listing)));
-                        return;
-                    }
-                    long net = listing.price() - tax;
-                    TransactionResult credited = net > 0 ? bank.credit(listing.owner(), currency, net, TransactionKind.ESTATE_RENT, note) : charged;
-                    if (!credited.success()) {
-                        logger.warning("Estate lease of " + listing.id() + ": the owner could not be paid (" + credited.status() + "); undoing it.");
-                        undoLease(listing, lease, tenant, trusted, currency, note, () ->
-                                done.accept(new Outcome(Result.PAYMENT_FAILED, listing, null, credited, 0)));
-                        return;
-                    }
-                    leases.put(lease.id(), lease);
-                    Map<String, String> values = values(lease, currency);
-                    values.put("{net}", CurrencyFormat.format(currency, net));
-                    platform.notify(listing.owner(), "estate.leased-notice", values, true);
-                    done.accept(new Outcome(Result.OK, listing, lease, null, listing.price()));
-                });
+                platform.io(() -> startLease(listing, deal, lease, done));
             });
         });
     }
 
-    /** Takes trust back, refunds the tenant, ends the stored lease (when there is one) and cancels the listing. */
-    private void undoLease(EstateListing listing, Lease stored, UUID tenant, List<ClaimBridge.ClaimInfo> trusted, Currency currency,
-                           String note, Runnable after) {
-        each(listing.world(), trusted, ClaimBridge.ClaimInfo::chunk, info -> {
-            claims.removeTrust(info.id(), tenant);
+    /** Every claim trusts the tenant: stores the lease, pays the owner and closes the deal together. IO thread. */
+    private void startLease(EstateListing listing, Deal deal, Lease lease, Consumer<Outcome> done) {
+        Currency currency = currencies.get().get(deal.currency());
+        long net = deal.price() - deal.tax();
+        TransactionResult credited;
+        try {
+            credited = bank.credit(listing.owner(), currency, net, TransactionKind.ESTATE_RENT, note(deal), () -> {
+                close(deal);
+                storage.insertLease(lease);
+            });
+        } catch (Exception failure) {
+            logger.log(Level.WARNING, "Could not store the lease of estate listing " + listing.id() + "; undoing it", failure);
+            undoLease(listing, deal, listing.chunks(), () -> done.accept(Outcome.of(Result.STORAGE_ERROR, listing)));
+            return;
+        }
+        if (!credited.success()) {
+            logger.warning("Estate lease of " + listing.id() + ": the owner could not be paid (" + credited.status() + "); undoing it.");
+            undoLease(listing, deal, listing.chunks(), () -> done.accept(new Outcome(Result.PAYMENT_FAILED, listing, null, credited, 0)));
+            return;
+        }
+        leases.put(lease.id(), lease);
+        dealing.remove(listing.id());
+        Map<String, String> values = values(lease, currency);
+        values.put("{net}", CurrencyFormat.format(currency, net));
+        platform.notify(listing.owner(), "estate.leased-notice", values, true);
+        done.accept(new Outcome(Result.OK, listing, lease, null, listing.price()));
+    }
+
+    /** Takes trust back on the given chunks, refunds the tenant and cancels the listing. */
+    private void undoLease(EstateListing listing, Deal deal, List<ChunkPos> trusted, Runnable after) {
+        each(listing.world(), trusted, chunk -> chunk, chunk -> {
+            ClaimBridge.ClaimInfo info = claims.claimAt(listing.world(), chunk.x(), chunk.z());
+            if (info != null && listing.owner().equals(info.owner())) claims.removeTrust(info.id(), deal.buyer());
             return true;
-        }, ignored -> platform.io(() -> {
-            TransactionResult refunded = bank.refund(tenant, currency, listing.price(), note + " refund");
-            if (!refunded.success())
-                logger.severe("Estate lease of " + listing.id() + ": refunding " + tenant + " failed (" + refunded.status() + "); refund "
-                        + CurrencyFormat.format(currency, listing.price()) + " by hand.");
-            if (stored != null) {
-                synchronized (stored) {
-                    stored.status(Lease.Status.ENDED);
-                }
-                persist(stored);
-            }
-            close(listing, EstateListing.Status.LEASED, EstateListing.Status.CANCELLED);
-            platform.notify(listing.owner(), "estate.listing-failed-notice", values(listing, currency), true);
-            after.run();
-        }));
+        }, ignored -> platform.io(() -> refund(listing, deal, EstateListing.Status.LEASED, after)));
     }
 
     private Result checkTake(EstateListing listing, UUID player, EstateListing.Type type) {
@@ -685,6 +798,11 @@ public final class EstateService {
         }
         EstateListing.Status target = admin && !listing.owner().equals(actor) ? EstateListing.Status.REMOVED : EstateListing.Status.CANCELLED;
         EndReason reason = target == EstateListing.Status.REMOVED ? EndReason.REMOVED : EndReason.UNLISTED;
+        if (dealing.contains(listing.id())) {
+            // Somebody is buying or renting it at this moment.
+            done.accept(Outcome.of(Result.NOT_AVAILABLE, listing));
+            return;
+        }
         Lease lease = leaseOf(listing);
         Currency currency = currencies.get().get(listing.currency());
         if (lease == null) {
@@ -702,32 +820,71 @@ public final class EstateService {
         }
         long refund = currency == null ? 0 : refundFor(lease, clock.getAsLong());
         platform.io(() -> {
-            if (!admin && refund > 0 && bank.balance(listing.owner(), currency) < refund) {
-                done.accept(new Outcome(Result.REFUND_NOT_AFFORDABLE, listing, lease, null, refund));
-                return;
-            }
             if (!flip(listing, EstateListing.Status.LEASED, target)) {
                 done.accept(Outcome.of(Result.NOT_AVAILABLE, listing));
                 return;
             }
-            if (!storeFlip(listing, EstateListing.Status.LEASED, target, done)) return;
-            long paid = endWithRefund(lease, reason, refund, currency);
+            long paid;
+            try {
+                paid = endWithRefund(lease, reason, refund, currency, admin, () -> {
+                    if (!storage.transitionListing(listing.id(), EstateListing.Status.LEASED, target))
+                        throw new EconomyStore.Superseded("estate listing " + listing.id() + " is not leased in storage");
+                });
+            } catch (EconomyStore.Superseded gone) {
+                logger.warning(gone.getMessage());
+                done.accept(Outcome.of(Result.NOT_AVAILABLE, listing));
+                return;
+            } catch (Exception failure) {
+                logger.log(Level.WARNING, "Could not end the lease of estate listing " + listing.id() + "; nothing was refunded", failure);
+                restore(listing, target, EstateListing.Status.LEASED);
+                done.accept(Outcome.of(Result.STORAGE_ERROR, listing));
+                return;
+            }
+            if (paid < 0) {
+                restore(listing, target, EstateListing.Status.LEASED);
+                done.accept(new Outcome(Result.REFUND_NOT_AFFORDABLE, listing, lease, null, refund));
+                return;
+            }
             if (target == EstateListing.Status.REMOVED) platform.notify(listing.owner(), "estate.removed-notice", values(listing, currency), true);
             done.accept(new Outcome(Result.OK, listing, lease, null, paid));
         });
     }
 
-    /** Pays the refund from the owner (as much as the owner has) and ends the lease. IO thread. Returns what was paid. */
-    private long endWithRefund(Lease lease, EndReason reason, long refund, Currency currency) {
-        long paid = 0;
-        if (refund > 0 && currency != null) {
-            paid = bank.refundFromOwner(lease.owner(), lease.tenant(), currency, refund, "estate lease " + lease.id() + " refund");
-            if (paid < refund)
-                logger.warning("Estate lease " + lease.id() + ": the owner could only refund " + CurrencyFormat.format(currency, paid)
-                        + " of " + CurrencyFormat.format(currency, refund) + " to " + lease.tenantName() + ".");
+    /**
+     * Ends a lease and pays the refund from the owner, both stored together with {@code work}. With {@code partly} an
+     * owner who has less pays what there is. Returns what was paid, or -1 when the owner could not pay all of it
+     * without {@code partly}; then nothing changed. IO thread.
+     */
+    private long endWithRefund(Lease lease, EndReason reason, long refund, Currency currency, boolean partly, EconomyStore.Work work) throws Exception {
+        long amount = currency == null ? 0 : refund;
+        TransactionResult moved = bank.refundFromOwner(lease.owner(), lease.tenant(), currency, amount, partly,
+                "estate lease " + lease.id() + " refund", () -> {
+                    storage.endLease(lease.id());
+                    work.run();
+                });
+        if (!moved.success()) {
+            if (!partly) return -1;
+            throw new IllegalStateException("the refund was refused (" + moved.status() + ")");
         }
+        long paid = moved.transaction() == null ? 0 : moved.transaction().amount();
+        if (paid < amount)
+            logger.warning("Estate lease " + lease.id() + ": the owner could only refund " + CurrencyFormat.format(currency, paid)
+                    + " of " + CurrencyFormat.format(currency, amount) + " to " + lease.tenantName() + ".");
         finish(lease, reason, paid);
         return paid;
+    }
+
+    /** Ends a lease whose claim is gone. When the refund cannot be stored the lease still ends, and the log names the refund. IO thread. */
+    private void endLost(Lease lease, long refund, Currency currency, EconomyStore.Work work) {
+        if (!lease.open()) return;
+        try {
+            endWithRefund(lease, EndReason.CLAIM_LOST, refund, currency, true, work);
+        } catch (Exception failure) {
+            logger.log(Level.SEVERE, "Estate lease " + lease.id() + " ended because its claim is gone, but the refund of "
+                    + (currency == null ? String.valueOf(refund) : CurrencyFormat.format(currency, refund)) + " to " + lease.tenantName()
+                    + " could not be stored; refund it by hand", failure);
+            finish(lease, EndReason.CLAIM_LOST, 0);
+        }
     }
 
     // ---- claims changed by DyClaim ------------------------------------------------------------------------------
@@ -751,14 +908,14 @@ public final class EstateService {
             platform.io(() -> {
                 close(listing, from, EstateListing.Status.CANCELLED);
                 platform.notify(listing.owner(), "estate.listing-ended-claim", values(listing, currency), true);
-                if (lease != null) endWithRefund(lease, EndReason.CLAIM_LOST, refund, currency);
+                if (lease != null) endLost(lease, refund, currency, () -> { });
             });
         }
         for (Lease lease : leases.values()) {
             if (!lease.open() || handled.contains(lease.id()) || !lease.owner().equals(previousOwner) || !lease.contains(world, x, z)) continue;
             Currency currency = currencies.get().get(lease.currency());
             long refund = currency == null ? 0 : refundFor(lease, clock.getAsLong());
-            platform.io(() -> endWithRefund(lease, EndReason.CLAIM_LOST, refund, currency));
+            platform.io(() -> endLost(lease, refund, currency, () -> { }));
         }
     }
 
@@ -770,6 +927,8 @@ public final class EstateService {
      * the trust is taken back and the lease ends. Runs on DyMarket-IO.
      */
     public void check() {
+        for (Lease lease : List.copyOf(unsaved)) persist(lease);
+        settleOpenDeals();
         long now = clock.getAsLong();
         for (EstateListing listing : new ArrayList<>(listings.values())) {
             if (listing.status() != EstateListing.Status.ACTIVE || !listing.expired(now)) continue;
@@ -818,37 +977,43 @@ public final class EstateService {
         if (currency == null) return false;
         String note = "estate lease " + lease.id() + " renewal";
         long tax = Math.min(lease.tax(), lease.price());
-        TransactionResult charged = bank.charge(lease.tenant(), currency, lease.price(), tax, TransactionKind.ESTATE_RENT, note);
-        if (!charged.success()) return false;
         long net = lease.price() - tax;
-        TransactionResult credited = net > 0 ? bank.credit(lease.owner(), currency, net, TransactionKind.ESTATE_RENT, note) : charged;
-        if (!credited.success()) {
-            bank.refund(lease.tenant(), currency, lease.price(), note + " refund");
-            logger.warning("Estate lease " + lease.id() + ": the owner could not receive the rent (" + credited.status() + "); the renewal was refunded.");
+        long before = lease.paidUntil();
+        long until = nextPaidUntil(before, lease.periodMillis(), clock.getAsLong());
+        try {
+            TransactionResult paid = bank.rent(lease.tenant(), lease.owner(), currency, lease.price(), tax, note, () -> {
+                if (!lease.open() || lease.evicted() || !storage.renewLease(lease.id(), until))
+                    throw new EconomyStore.Superseded("estate lease " + lease.id() + " ended before its renewal");
+            });
+            if (!paid.success()) return false;
+        } catch (EconomyStore.Superseded ended) {
+            return false;
+        } catch (Exception failure) {
+            logger.log(Level.WARNING, "Estate lease " + lease.id() + ": the renewal could not be stored; nothing was charged (will retry)", failure);
             return false;
         }
-        long until;
-        boolean evictedMeanwhile;
+        boolean over, evictedMeanwhile;
         synchronized (lease) {
             evictedMeanwhile = lease.open() && lease.evicted();
-            if (!lease.open() || evictedMeanwhile) {
-                // Ended or evicted while being charged (the tenant left, or the owner chose to end it at that moment):
-                // the owner's share and the tax go back, and no new period starts.
-                bank.refundFromOwner(lease.owner(), lease.tenant(), currency, net, note + " refund");
-                if (tax > 0) bank.refund(lease.tenant(), currency, tax, note + " refund");
-                if (!evictedMeanwhile) return true;
-                until = 0;
-            } else {
-                until = nextPaidUntil(lease.paidUntil(), lease.periodMillis(), clock.getAsLong());
+            over = !lease.open() || evictedMeanwhile;
+            if (!over) {
                 lease.paidUntil(until);
                 lease.status(Lease.Status.ACTIVE);
             }
         }
-        if (evictedMeanwhile) {
-            finish(lease, EndReason.EVICTED, 0);
+        if (over) {
+            // Ended or evicted while the payment was being stored (the tenant left, or the owner chose to end it at
+            // that moment): the owner's share and the tax go back, and no new period starts.
+            try {
+                bank.refundFromOwner(lease.owner(), lease.tenant(), currency, net, true, note + " refund", () -> { });
+                if (tax > 0) bank.refund(lease.tenant(), currency, tax, note + " refund", () -> { });
+            } catch (Exception failure) {
+                logger.log(Level.SEVERE, "Estate lease " + lease.id() + " ended during its renewal, and the refund of "
+                        + CurrencyFormat.format(currency, lease.price()) + " to " + lease.tenantName() + " could not be stored; refund it by hand", failure);
+            }
+            if (evictedMeanwhile) finish(lease, EndReason.EVICTED, 0);
             return true;
         }
-        persist(lease);
         long trustUntil = until + settings.graceMillis();
         Set<String> rights = settings.rights();
         UUID tenant = lease.tenant();
@@ -946,18 +1111,6 @@ public final class EstateService {
         }
     }
 
-    /** Puts a listing back on the market after a failed payment (storage and memory). IO thread. */
-    private void reopen(EstateListing listing, EstateListing.Status from) {
-        try {
-            if (!storage.transitionListing(listing.id(), from, EstateListing.Status.ACTIVE))
-                logger.warning("Estate listing " + listing.id() + " was not " + from + " any more while putting it back on the market.");
-        } catch (Exception failure) {
-            logger.log(Level.SEVERE, "Estate listing " + listing.id() + " could not be put back on the market in storage", failure);
-            return;
-        }
-        restore(listing, from, EstateListing.Status.ACTIVE);
-    }
-
     private void restore(EstateListing listing, EstateListing.Status from, EstateListing.Status to) {
         synchronized (listing) {
             if (listing.status() != from) return;
@@ -979,8 +1132,10 @@ public final class EstateService {
     private void persist(Lease lease) {
         try {
             storage.updateLease(lease);
+            unsaved.remove(lease);
         } catch (Exception failure) {
-            logger.log(Level.WARNING, "Could not save estate lease " + lease.id(), failure);
+            unsaved.add(lease);
+            logger.log(Level.WARNING, "Could not save estate lease " + lease.id() + " (will retry)", failure);
         }
     }
 

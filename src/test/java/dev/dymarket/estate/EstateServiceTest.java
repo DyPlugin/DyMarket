@@ -89,10 +89,48 @@ class EstateServiceTest {
         final Map<String, EstateListing.Status> listings = new HashMap<>();
         final Map<String, Lease.Status> leases = new HashMap<>();
         final Map<String, Long> paidUntil = new HashMap<>();
+        final Map<String, EstateListing> rows = new HashMap<>();
+        final Map<String, EstateService.Deal> deals = new LinkedHashMap<>();
+        /** Every write fails, as on a full disk. */
+        boolean fail;
+
+        /** One database transaction: an exception puts everything back. */
+        void transaction(dev.dymarket.economy.EconomyStore.Work work) throws Exception {
+            if (fail) throw new java.sql.SQLException("disk full");
+            var oldListings = new HashMap<>(listings);
+            var oldLeases = new HashMap<>(leases);
+            var oldPaid = new HashMap<>(paidUntil);
+            var oldDeals = new LinkedHashMap<>(deals);
+            try {
+                work.run();
+            } catch (Exception failure) {
+                listings.clear(); listings.putAll(oldListings);
+                leases.clear(); leases.putAll(oldLeases);
+                paidUntil.clear(); paidUntil.putAll(oldPaid);
+                deals.clear(); deals.putAll(oldDeals);
+                throw failure;
+            }
+        }
 
         @Override public List<EstateListing> loadListings() { return List.of(); }
         @Override public List<Lease> loadLeases() { return List.of(); }
-        @Override public void insertListing(EstateListing listing) { listings.put(listing.id(), listing.status()); }
+        @Override public void insertListing(EstateListing listing) {
+            listings.put(listing.id(), listing.status());
+            rows.put(listing.id(), listing);
+        }
+        @Override public EstateListing findListing(String id) { return rows.get(id); }
+        @Override public void insertDeal(EstateService.Deal deal) { deals.put(deal.listingId(), deal); }
+        @Override public boolean deleteDeal(String id) { return deals.remove(id) != null; }
+        @Override public List<EstateService.Deal> deals() { return List.copyOf(deals.values()); }
+
+        @Override public boolean renewLease(String id, long until) {
+            if (leases.get(id) == Lease.Status.ENDED) return false;
+            leases.put(id, Lease.Status.ACTIVE);
+            paidUntil.put(id, until);
+            return true;
+        }
+
+        @Override public void endLease(String id) { leases.put(id, Lease.Status.ENDED); }
 
         @Override public boolean transitionListing(String id, EstateListing.Status from, EstateListing.Status to) {
             if (listings.get(id) != from) return false;
@@ -105,42 +143,65 @@ class EstateServiceTest {
             paidUntil.put(lease.id(), lease.paidUntil());
         }
 
-        @Override public void updateLease(Lease lease) {
+        @Override public void updateLease(Lease lease) throws Exception {
+            if (fail) throw new java.sql.SQLException("disk full");
             leases.put(lease.id(), lease.status());
             paidUntil.put(lease.id(), lease.paidUntil());
         }
     }
 
+    /** Money and storage change together, as in EconomyService.settle. */
     static final class FakeBank implements EstateService.Bank {
         final Map<UUID, Long> balances = new HashMap<>();
+        final FakeStore store;
         long taxSink;
+
+        FakeBank(FakeStore store) { this.store = store; }
 
         long balance(UUID id) { return balances.getOrDefault(id, 0L); }
 
-        @Override public TransactionResult charge(UUID payer, Currency currency, long price, long tax, TransactionKind kind, String note) {
-            if (balance(payer) < price) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, balance(payer));
-            balances.put(payer, balance(payer) - price);
+        /** Every player's money plus the tax that left the economy. */
+        long total() { return taxSink + balances.values().stream().mapToLong(Long::longValue).sum(); }
+
+        private TransactionResult move(UUID from, UUID to, long amount, dev.dymarket.economy.EconomyStore.Work work) throws Exception {
+            if (from != null && balance(from) < amount) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, balance(from));
+            store.transaction(work);
+            if (from != null) balances.put(from, balance(from) - amount);
+            if (to != null) balances.put(to, balance(to) + amount);
+            UUID shown = from != null ? from : to;
+            return TransactionResult.success(balance(shown), amount == 0 ? List.of() : List.of(new dev.dymarket.economy.Transaction("1", 0,
+                    TransactionKind.REFUND, "money", from, to, amount, 0, 0, null, null, null)));
+        }
+
+        @Override public TransactionResult charge(UUID payer, Currency currency, long price, long tax, TransactionKind kind, String note,
+                                                  dev.dymarket.economy.EconomyStore.Work work) throws Exception {
+            TransactionResult result = move(payer, null, price, work);
+            if (result.success()) taxSink += tax;
+            return result;
+        }
+
+        @Override public TransactionResult credit(UUID receiver, Currency currency, long amount, TransactionKind kind, String note,
+                                                  dev.dymarket.economy.EconomyStore.Work work) throws Exception {
+            return move(null, receiver, amount, work);
+        }
+
+        @Override public TransactionResult refund(UUID receiver, Currency currency, long amount, String note,
+                                                  dev.dymarket.economy.EconomyStore.Work work) throws Exception {
+            return move(null, receiver, amount, work);
+        }
+
+        @Override public TransactionResult rent(UUID tenant, UUID owner, Currency currency, long price, long tax, String note,
+                                                dev.dymarket.economy.EconomyStore.Work work) throws Exception {
+            TransactionResult result = move(tenant, owner, price, work);
+            if (!result.success()) return result;
+            balances.put(owner, balance(owner) - tax);
             taxSink += tax;
-            return TransactionResult.success(balance(payer), List.of());
+            return result;
         }
 
-        @Override public TransactionResult credit(UUID receiver, Currency currency, long amount, TransactionKind kind, String note) {
-            balances.put(receiver, balance(receiver) + amount);
-            return TransactionResult.success(balance(receiver), List.of());
-        }
-
-        @Override public TransactionResult refund(UUID receiver, Currency currency, long amount, String note) {
-            return credit(receiver, currency, amount, TransactionKind.REFUND, note);
-        }
-
-        @Override public long balance(UUID player, Currency currency) { return balance(player); }
-
-        @Override public long refundFromOwner(UUID owner, UUID tenant, Currency currency, long amount, String note) {
-            long move = Math.min(amount, balance(owner));
-            if (move <= 0) return 0;
-            balances.put(owner, balance(owner) - move);
-            balances.put(tenant, balance(tenant) + move);
-            return move;
+        @Override public TransactionResult refundFromOwner(UUID owner, UUID tenant, Currency currency, long amount, boolean partly, String note,
+                                                           dev.dymarket.economy.EconomyStore.Work work) throws Exception {
+            return move(owner, tenant, partly ? Math.min(amount, balance(owner)) : amount, work);
         }
     }
 
@@ -153,9 +214,13 @@ class EstateServiceTest {
 
         @Override public void io(Runnable task) { task.run(); }
 
+        /** When set, claim changes wait here instead of running (a server that stops, or a slow region). */
+        List<Runnable> held;
+
         @Override public void region(String world, int chunkX, int chunkZ, Runnable task) {
             regionCalls++;
-            task.run();
+            if (held != null) held.add(task);
+            else task.run();
         }
 
         @Override public void notify(UUID player, String key, Map<String, String> values, boolean keep) {
@@ -181,10 +246,16 @@ class EstateServiceTest {
     @BeforeEach void setUp() {
         claims = new FakeClaims();
         store = new FakeStore();
-        bank = new FakeBank();
+        bank = new FakeBank(store);
         platform = new FakePlatform();
+        start(List.of(), List.of());
+    }
+
+    /** A server start: a new service over the same storage, balances and claims. */
+    void start(List<EstateListing> open, List<Lease> running) {
         CurrencyRegistry registry = new CurrencyRegistry(List.of(MONEY));
         service = new EstateService(store, bank, platform, claims, () -> registry, clock::get, Logger.getLogger("test"));
+        service.load(open, running);
         service.settings(new EstateService.Settings("money", List.of("money"), 64, 10.0, true, 1.0, 1_000_000.0, true, 1, 90,
                 Set.of("build", "containers"), 24 * HOUR, 100, 30 * DAY));
     }
@@ -554,5 +625,174 @@ class EstateServiceTest {
         assertEquals(Lease.Status.ACTIVE, lease.status());
         assertEquals(before - 100_00L, bank.balance(buyer), "only one period charged");
         assertEquals(start + 47 * DAY, lease.paidUntil(), "the new period starts at the renewal");
+    }
+
+    // ---- 1.0.0: stops and disk failures in the middle of a deal ----------------------------------------------
+
+    private EstateListing offered(EstateListing.Type type, int chunks) {
+        row(chunks);
+        bank.balances.put(buyer, 1_000_00L);
+        return list(owner, type, 500_00, type == EstateListing.Type.RENT ? 7 : 0, 0, false).listing();
+    }
+
+    @Test void aStopBeforeTheClaimsMoveRefundsTheBuyerOnTheNextStart() {
+        EstateListing listing = offered(EstateListing.Type.SALE, 3);
+        platform.held = new ArrayList<>();
+        assertNull(buy(listing.id(), buyer), "the sale did not finish");
+        assertEquals(500_00L, bank.balance(buyer), "paid");
+        assertEquals(1, store.deals.size(), "and remembered");
+        platform.held = null;
+        start(List.of(), List.of());
+        service.check();
+        assertEquals(1_000_00L, bank.balance(buyer), "refunded");
+        assertEquals(0L, bank.balance(owner));
+        assertEquals(owner, claims.ownerAt(1, 0));
+        assertEquals(EstateListing.Status.CANCELLED, store.listings.get(listing.id()));
+        assertTrue(store.deals.isEmpty());
+        service.check();
+        assertEquals(1_000_00L, bank.balance(buyer), "refunded once");
+    }
+
+    @Test void aStopHalfwayThroughTheClaimsGivesThemBackAndRefunds() {
+        EstateListing listing = offered(EstateListing.Type.SALE, 3);
+        platform.held = new ArrayList<>();
+        buy(listing.id(), buyer);
+        platform.held.remove(0).run();
+        assertEquals(buyer, claims.ownerAt(0, 0), "one claim moved before the stop");
+        platform.held = null;
+        start(List.of(), List.of());
+        service.check();
+        for (int x = 0; x < 3; x++) assertEquals(owner, claims.ownerAt(x, 0), "chunk " + x);
+        assertEquals(1_000_00L, bank.balance(buyer));
+        assertEquals(0L, bank.balance(owner));
+    }
+
+    @Test void anOwnerWhosePayCouldNotBeStoredIsPaidByTheNextCheck() {
+        EstateListing listing = offered(EstateListing.Type.SALE, 2);
+        platform.held = new ArrayList<>();
+        AtomicReference<Outcome> result = new AtomicReference<>();
+        service.buy(listing.id(), buyer, "Buyer", result::set);
+        store.fail = true;
+        while (!platform.held.isEmpty()) platform.held.remove(0).run();
+        platform.held = null;
+        assertEquals(Result.OK, result.get().result(), "the buyer has the claims");
+        assertEquals(0L, bank.balance(owner));
+        store.fail = false;
+        service.check();
+        assertEquals(450_00L, bank.balance(owner), "paid now");
+        assertEquals(buyer, claims.ownerAt(1, 0));
+        service.check();
+        assertEquals(450_00L, bank.balance(owner), "paid once");
+        assertEquals(500_00L, bank.balance(buyer));
+    }
+
+    @Test void aPaymentThatCannotBeStoredChargesNothing() {
+        EstateListing listing = offered(EstateListing.Type.SALE, 2);
+        store.fail = true;
+        assertEquals(Result.STORAGE_ERROR, buy(listing.id(), buyer).result());
+        store.fail = false;
+        assertEquals(1_000_00L, bank.balance(buyer));
+        assertEquals(owner, claims.ownerAt(0, 0));
+        assertTrue(store.deals.isEmpty());
+        assertEquals(Result.OK, buy(listing.id(), buyer).result(), "still for sale");
+    }
+
+    @Test void aRefundThatCannotBeStoredIsPaidByTheNextCheck() {
+        EstateListing listing = offered(EstateListing.Type.SALE, 2);
+        claims.failTransferAt = 1;
+        platform.held = new ArrayList<>();
+        AtomicReference<Outcome> result = new AtomicReference<>();
+        service.buy(listing.id(), buyer, "Buyer", result::set);
+        store.fail = true;
+        while (!platform.held.isEmpty()) platform.held.remove(0).run();
+        platform.held = null;
+        assertEquals(Result.CLAIM_FAILED, result.get().result());
+        assertEquals(500_00L, bank.balance(buyer));
+        store.fail = false;
+        service.check();
+        assertEquals(1_000_00L, bank.balance(buyer));
+        assertEquals(EstateListing.Status.CANCELLED, store.listings.get(listing.id()));
+    }
+
+    @Test void aStopWhileALeaseStartsRefundsTheTenantAndTakesTheTrustBack() {
+        EstateListing listing = offered(EstateListing.Type.RENT, 2);
+        platform.held = new ArrayList<>();
+        lease(listing.id(), buyer);
+        platform.held.remove(0).run();
+        assertNotNull(claims.trustAt(0, 0, buyer));
+        platform.held = null;
+        start(List.of(), List.of());
+        service.check();
+        assertEquals(1_000_00L, bank.balance(buyer));
+        assertEquals(0L, bank.balance(owner));
+        assertNull(claims.trustAt(0, 0, buyer));
+        assertTrue(store.leases.isEmpty());
+        assertEquals(EstateListing.Status.CANCELLED, store.listings.get(listing.id()));
+    }
+
+    @Test void aLeaseThatCannotBeStoredIsUndoneCompletely() {
+        EstateListing listing = offered(EstateListing.Type.RENT, 2);
+        platform.held = new ArrayList<>();
+        AtomicReference<Outcome> result = new AtomicReference<>();
+        service.lease(listing.id(), buyer, "Tenant", result::set);
+        platform.held.remove(0).run();
+        store.fail = true;
+        platform.held.remove(0).run();
+        store.fail = false;
+        while (!platform.held.isEmpty()) platform.held.remove(0).run();
+        platform.held = null;
+        assertEquals(Result.STORAGE_ERROR, result.get().result());
+        assertEquals(1_000_00L, bank.balance(buyer));
+        assertEquals(0L, bank.balance(owner), "the owner's rent and the lease are stored together");
+        assertNull(claims.trustAt(1, 0, buyer));
+        assertTrue(service.leasesOf(buyer).isEmpty());
+    }
+
+    @Test void aRenewalThatCannotBeStoredChargesNothingAndIsTriedAgain() {
+        long start = clock.get();
+        Lease lease = rentedOut(1, 100_00, 7);
+        long tenant = bank.balance(buyer), landlord = bank.balance(owner);
+        clock.set(start + 7 * DAY + 1);
+        store.fail = true;
+        service.check();
+        assertEquals(tenant, bank.balance(buyer));
+        assertEquals(landlord, bank.balance(owner));
+        assertEquals(start + 7 * DAY, lease.paidUntil(), "no free period");
+        store.fail = false;
+        service.check();
+        assertEquals(Lease.Status.ACTIVE, lease.status());
+        assertEquals(tenant - 100_00L, bank.balance(buyer));
+        assertEquals(start + 14 * DAY, lease.paidUntil());
+        assertEquals(start + 14 * DAY, store.paidUntil.get(lease.id()));
+    }
+
+    @Test void anUnlistWhoseRefundCannotBeStoredKeepsTheLease() {
+        Lease lease = rentedOut(1, 700_00, 7);
+        bank.balances.put(owner, 1_000_00L);
+        long tenant = bank.balance(buyer), landlord = bank.balance(owner);
+        AtomicReference<Outcome> result = new AtomicReference<>();
+        store.fail = true;
+        service.unlist(lease.listingId(), owner, false, result::set);
+        assertEquals(Result.STORAGE_ERROR, result.get().result());
+        store.fail = false;
+        assertEquals(tenant, bank.balance(buyer));
+        assertEquals(landlord, bank.balance(owner));
+        assertEquals(Lease.Status.ACTIVE, lease.status());
+        assertNotNull(claims.trustAt(0, 0, buyer));
+        service.unlist(lease.listingId(), owner, false, result::set);
+        assertEquals(Result.OK, result.get().result());
+        assertEquals(tenant + 700_00L, bank.balance(buyer), "refunded once");
+    }
+
+    @Test void aListingCannotBeTakenOffWhileSomebodyBuysIt() {
+        EstateListing listing = offered(EstateListing.Type.SALE, 2);
+        platform.held = new ArrayList<>();
+        AtomicReference<Outcome> bought = new AtomicReference<>(), unlisted = new AtomicReference<>();
+        service.buy(listing.id(), buyer, "Buyer", bought::set);
+        service.unlist(listing.id(), owner, false, unlisted::set);
+        assertNotEquals(Result.OK, unlisted.get().result());
+        while (!platform.held.isEmpty()) platform.held.remove(0).run();
+        assertEquals(Result.OK, bought.get().result());
+        assertEquals(1_000_00L, bank.total(), "no money appeared or vanished");
     }
 }

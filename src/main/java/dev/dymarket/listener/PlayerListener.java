@@ -56,10 +56,14 @@ public final class PlayerListener implements Listener {
                 if (!plugin.economy().loaded(id)) preload(id, name);
                 else plugin.economy().ensure(id, name);
                 plugin.store().upsertPlayer(id, name, System.currentTimeMillis());
-                List<SqliteStore.Notice> notices = plugin.store().takeNotices(id);
+                plugin.notes().joined(id);
+                List<SqliteStore.Notice> notices = plugin.store().notices(id);
                 if (notices.isEmpty()) return;
+                // Deleted after they were shown: a player who leaves within these two seconds gets them next time.
                 plugin.scheduler().runLater(player, () -> {
+                    if (!player.isOnline()) return;
                     for (SqliteStore.Notice notice : notices) plugin.messages().send(player, notice.key(), notice.values());
+                    plugin.io().execute(() -> forgetNotices(notices));
                 }, 40L);
             } catch (Exception failure) {
                 plugin.getLogger().warning("Could not update player data for " + name + ": " + failure.getMessage());
@@ -67,14 +71,24 @@ public final class PlayerListener implements Listener {
         });
     }
 
+    private void forgetNotices(List<SqliteStore.Notice> shown) {
+        try {
+            plugin.store().deleteNotices(shown);
+        } catch (Exception failure) {
+            plugin.getLogger().warning("Could not delete shown notices: " + failure.getMessage());
+        }
+    }
+
     @EventHandler(priority = EventPriority.MONITOR)
     public void onQuit(PlayerQuitEvent event) {
         UUID id = event.getPlayer().getUniqueId();
         String name = event.getPlayer().getName();
-        plugin.rateLimiter().forget(id);
+        // The limit counts the last minute, so it stays when a player leaves and joins again.
+        plugin.rateLimiter().prune();
         plugin.cooldowns().prune(Commands.longestCooldownMillis(plugin));
         plugin.messages().forget(id);
         plugin.payBlocked().remove(id);
+        plugin.payRequests().forget(id);
         plugin.io().execute(() -> {
             try {
                 plugin.store().upsertPlayer(id, name, System.currentTimeMillis());

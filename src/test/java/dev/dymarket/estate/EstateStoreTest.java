@@ -23,7 +23,7 @@ class EstateStoreTest {
     @BeforeEach void open() throws Exception {
         sqlite = new SqliteStore(new File(folder, "data.db"), Logger.getLogger("test"));
         sqlite.open();
-        store = new EstateStore(sqlite);
+        store = new EstateStore(sqlite, Logger.getLogger("test"));
         store.prepare();
     }
 
@@ -120,5 +120,26 @@ class EstateStoreTest {
         assertEquals(List.of(new ChunkPos(1, 2), new ChunkPos(-3, 4)), ChunkPos.decode("1,2;oops;-3,4;5"));
         assertEquals("1,2;-3,4", ChunkPos.encode(List.of(new ChunkPos(1, 2), new ChunkPos(-3, 4))));
         assertTrue(ChunkPos.decode(null).isEmpty());
+    }
+
+    @Test void openDealsAndRenewalsRoundTrip() throws Exception {
+        store.insertListing(listing("abc", EstateListing.Type.RENT, 10));
+        EstateService.Deal deal = new EstateService.Deal("abc", EstateListing.Type.RENT, tenant, "Tenant", 700, 35, "money", 99);
+        store.insertDeal(deal);
+        assertEquals(List.of(deal), store.deals());
+        UUID merged = UUID.randomUUID();
+        sqlite.mergeOwnership(tenant, merged, "Merged");
+        assertEquals(merged, store.deals().get(0).buyer(), "a merge moves an open deal too");
+        assertTrue(store.deleteDeal("abc"));
+        assertFalse(store.deleteDeal("abc"), "settled once");
+
+        Lease lease = new Lease("lea", "abc", owner, "Owner", tenant, "Tenant", "world", List.of(new ChunkPos(0, 0)), 700, "money", 7,
+                100, 200, true, false, 0, Lease.Status.ACTIVE);
+        store.insertLease(lease);
+        assertTrue(store.renewLease("lea", 900));
+        assertEquals(900, store.findLease("lea").paidUntil());
+        store.endLease("lea");
+        assertFalse(store.renewLease("lea", 1_600), "an ended lease is not renewed");
+        assertEquals(900, store.findLease("lea").paidUntil());
     }
 }

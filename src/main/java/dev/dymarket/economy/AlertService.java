@@ -12,12 +12,12 @@ import java.util.UUID;
 
 /**
  * Reports large transfers between players (and large Vault payments from other plugins) to staff with the
- * notify permission, the console and, when DyDiscord offers a staff-alert API, Discord.
+ * notify permission, the console and, with DyDiscord 1.6.0 or newer, Discord.
  */
 public final class AlertService {
     /** Kinds where money moves because of players; admin actions are not alerted. */
     static final Set<TransactionKind> WATCHED = Set.of(TransactionKind.PAY, TransactionKind.VAULT, TransactionKind.AH_SALE,
-            TransactionKind.ESTATE_SALE, TransactionKind.ESTATE_RENT);
+            TransactionKind.ESTATE_SALE, TransactionKind.ESTATE_RENT, TransactionKind.NOTE);
 
     private final DyMarket plugin;
     private final DyDiscordHook discord;

@@ -17,7 +17,7 @@ commands:
     aliases: [bal, money, para, bakiye]
   pay:
     description: Transfer money to a player
-    usage: /<command> <player> <amount> [currency] | toggle
+    usage: /<command> <player> <amount> [currency] | request|accept|deny | toggle
     aliases: [ode, gonder]
   baltop:
     description: Show the top balances
@@ -29,7 +29,7 @@ commands:
     aliases: [credit, kredi]
   ah:
     description: Open the auction house
-    usage: /<command> [sell|list|mine|collect|cancel|buy|search|info|prices]
+    usage: /<command> [sell|list|mine|collect|cancel|buy|search|info|prices|relist]
     aliases: [auction, auctionhouse, pazar, muzayede]
   estate:
     description: Sell or rent your claims, or buy and rent others' claims
@@ -37,15 +37,15 @@ commands:
     aliases: [realestate, emlak]
   dymarket:
     description: DyMarket help and your language; /dymarket admin for staff
-    usage: /<command> [help|language|history|admin]
+    usage: /<command> [help|language|history|withdraw|admin]
     aliases: [dym, market]
   dyma:
     description: Shortcut for /dymarket admin
-    usage: /<command> [help|give|take|set|reset|log|rollback|merge|import|ah|estate|language|reload]
+    usage: /<command> [help|give|take|set|reset|log|rollback|merge|import|stats|ah|estate|language|reload]
     permission: dymarket.admin
   economy:
     description: Staff economy commands
-    usage: /<command> [help|give|take|set|reset|log|rollback|merge|import]
+    usage: /<command> [help|give|take|set|reset|log|rollback|merge|import|stats]
     aliases: [eco, ekonomi]
     permission: dymarket.admin.economy
 
@@ -57,6 +57,8 @@ permissions:
       dymarket.balance: true
       dymarket.pay: true
       dymarket.pay.toggle: true
+      dymarket.pay.request: true
+      dymarket.notes: true
       dymarket.history: true
       dymarket.baltop: true
       dymarket.credits: true
@@ -81,6 +83,12 @@ permissions:
     default: true
   dymarket.pay.toggle:
     description: Turn payments from other players off and on with /pay toggle.
+    default: true
+  dymarket.pay.request:
+    description: Ask online players for money with /pay request.
+    default: true
+  dymarket.notes:
+    description: Turn money into banknotes with /dymarket withdraw (notes.enabled in config.yml). Redeeming needs no permission.
     default: true
   dymarket.history:
     description: See your own transactions with /dymarket history.
@@ -119,7 +127,7 @@ permissions:
     description: Use /dyma, reload, and set the language for everyone.
     default: op
   dymarket.admin.economy:
-    description: Give, take, set, view logs, roll back, merge accounts and import balances.
+    description: Give, take, set, view logs and the economy report, roll back, merge accounts and import balances.
     default: op
   dymarket.admin.ah:
     description: Remove and purge auction listings.

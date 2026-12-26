@@ -26,7 +26,9 @@ public final class CommandWords {
                 {"send", "gönder"}, {"exchange", "çevir"}, {"autorenew", "otoyenile"}, {"leave", "ayrıl"},
                 {"evict", "tahliye"}, {"remove", "sil"}, {"purge", "temizle"}, {"lease", "tut"},
                 {"confirm", "onayla"}, {"force", "zorla"}, {"auto", "oto"}, {"here", "burası"}, {"reset", "sıfırla"}, {"price", "fiyat"},
-                {"prices", "fiyatlar"}, {"toggle", "değiştir"}, {"history", "geçmiş"}};
+                {"prices", "fiyatlar"}, {"toggle", "değiştir"}, {"history", "geçmiş"},
+                {"request", "iste"}, {"accept", "kabul"}, {"deny", "reddet"}, {"relist", "yenidensat"}, {"withdraw", "çek"},
+                {"stats", "istatistik"}};
         for (String[] pair : pairs) TR.put(pair[0], pair[1]);
         EXTRA.put("lang", "language");
         EXTRA.put("yonetici", "admin");

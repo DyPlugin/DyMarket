@@ -30,7 +30,7 @@ import java.util.logging.Logger;
  * ({@link IoThread}), which is the only thread that ever holds the connection.
  */
 public final class SqliteStore implements EconomyStore {
-    public static final int SCHEMA = 2;
+    public static final int SCHEMA = 3;
 
     public record TopEntry(UUID id, String name, long balance) { }
 
@@ -143,7 +143,19 @@ public final class SqliteStore implements EconomyStore {
                 addColumn(statement, "auction_listings", "sold", "INTEGER DEFAULT 0");
                 statement.execute("CREATE INDEX IF NOT EXISTS auction_sold ON auction_listings(material, sold)");
             }
-            // Later schema versions add "if (version < 3) { ... }" here.
+            if (version < 3) {
+                // 1.0.0: items in the collection box remember their last price (/ah relist); banknotes; estate deals that
+                // were paid but not finished yet, so a crash in the middle is settled at the next start.
+                addColumn(statement, "collect_box", "price", "INTEGER DEFAULT 0");
+                addColumn(statement, "collect_box", "currency", "TEXT");
+                statement.execute("CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, owner TEXT, currency TEXT, amount INTEGER,"
+                        + " created INTEGER, status TEXT, used_by TEXT, used INTEGER DEFAULT 0)");
+                statement.execute("CREATE INDEX IF NOT EXISTS notes_waiting ON notes(status, owner)");
+                statement.execute("CREATE TABLE IF NOT EXISTS estate_deals(id TEXT PRIMARY KEY, type TEXT, buyer TEXT, buyer_name TEXT,"
+                        + " price INTEGER, tax INTEGER, currency TEXT, ts INTEGER)");
+                statement.execute("CREATE INDEX IF NOT EXISTS transactions_time ON transactions(ts)");
+            }
+            // Later schema versions add "if (version < 4) { ... }" here.
             setMeta("schema", String.valueOf(SCHEMA));
             connection.commit();
         } catch (SQLException failure) {
@@ -209,21 +221,47 @@ public final class SqliteStore implements EconomyStore {
     // ---- backups --------------------------------------------------------------------------------------------
 
     /**
-     * Copies the database to backups/data-&lt;date&gt;.db and keeps the newest {@code keep} copies.
-     * Call it before {@link #open()} so the file is complete.
+     * Copies the database to backups/data-&lt;date&gt;.db and keeps the newest {@code keep} copies. A file that this
+     * version is about to upgrade is also copied once to backups/data-schema-&lt;n&gt;.db, which is never replaced or
+     * removed. Call it before {@link #open()} so the file is complete.
      */
     public static void backup(File database, File folder, LocalDate date, int keep) throws IOException {
         if (!database.isFile()) return;
         Files.createDirectories(folder.toPath());
         String base = database.getName().replaceFirst("\\.db$", "");
-        Path target = folder.toPath().resolve(base + "-" + date + ".db");
-        Path temporary = target.resolveSibling(target.getFileName() + ".tmp");
-        Files.copy(database.toPath(), temporary, StandardCopyOption.REPLACE_EXISTING);
-        Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
-        File[] copies = folder.listFiles((dir, name) -> name.startsWith(base + "-") && name.endsWith(".db"));
+        int schema = finishLog(database);
+        if (schema > 0 && schema < SCHEMA) {
+            Path before = folder.toPath().resolve(base + "-schema-" + schema + ".db");
+            if (!Files.exists(before)) copy(database.toPath(), before);
+        }
+        copy(database.toPath(), folder.toPath().resolve(base + "-" + date + ".db"));
+        java.util.regex.Pattern dated = java.util.regex.Pattern.compile(java.util.regex.Pattern.quote(base) + "-\\d{4}-\\d{2}-\\d{2}\\.db");
+        File[] copies = folder.listFiles((dir, name) -> dated.matcher(name).matches());
         if (copies == null || copies.length <= keep) return;
         java.util.Arrays.sort(copies, java.util.Comparator.comparing(File::getName).reversed());
         for (int i = keep; i < copies.length; i++) Files.deleteIfExists(copies[i].toPath());
+    }
+
+    private static void copy(Path from, Path to) throws IOException {
+        Path temporary = to.resolveSibling(to.getFileName() + ".tmp");
+        Files.copy(from, temporary, StandardCopyOption.REPLACE_EXISTING);
+        Files.move(temporary, to, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    /**
+     * After a crash the newest changes are still in the "-wal" file next to the database; this moves them into the
+     * database so the copy has them. Returns the schema number, 0 when it cannot be read.
+     */
+    private static int finishLog(File database) {
+        try (Connection open = DriverManager.getConnection("jdbc:sqlite:" + database.getAbsolutePath()); Statement statement = open.createStatement()) {
+            statement.execute("PRAGMA busy_timeout=5000");
+            statement.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+            try (ResultSet result = statement.executeQuery("SELECT value FROM meta WHERE key = 'schema'")) {
+                return result.next() ? Integer.parseInt(result.getString(1)) : 0;
+            }
+        } catch (SQLException | NumberFormatException unreadable) {
+            return 0;
+        }
     }
 
     // ---- economy --------------------------------------------------------------------------------------------
@@ -267,10 +305,43 @@ public final class SqliteStore implements EconomyStore {
         }
     }
 
+    /**
+     * Runs {@code work} in one database transaction: all of it is stored or, after an exception, nothing. Inside a
+     * running transaction it joins that one.
+     */
+    public void transaction(Work work) throws Exception {
+        Connection db = connection;
+        if (db == null) throw new SQLException("The database is closed");
+        if (!db.getAutoCommit()) {
+            work.run();
+            return;
+        }
+        db.setAutoCommit(false);
+        boolean stored = false;
+        try {
+            work.run();
+            db.commit();
+            stored = true;
+        } finally {
+            try {
+                if (!stored) db.rollback();
+            } catch (SQLException failure) {
+                logger.warning("Could not undo a database change: " + failure.getMessage());
+            } finally {
+                db.setAutoCommit(true);
+            }
+        }
+    }
+
     @Override
-    public void save(List<AccountSnapshot> accounts, List<Transaction> transactions, Map<String, String> reversals) throws SQLException {
-        boolean auto = connection.getAutoCommit();
-        connection.setAutoCommit(false);
+    public void save(List<AccountSnapshot> accounts, List<Transaction> transactions, Map<String, String> reversals, Work work) throws Exception {
+        transaction(() -> {
+            write(accounts, transactions, reversals);
+            if (work != null) work.run();
+        });
+    }
+
+    private void write(List<AccountSnapshot> accounts, List<Transaction> transactions, Map<String, String> reversals) throws SQLException {
         long now = System.currentTimeMillis();
         try (PreparedStatement account = connection.prepareStatement("INSERT INTO accounts(uuid, name, currency, balance, updated)"
                 + " VALUES(?, ?, ?, ?, ?) ON CONFLICT(uuid, currency) DO UPDATE SET name = excluded.name, balance = excluded.balance,"
@@ -314,12 +385,6 @@ public final class SqliteStore implements EconomyStore {
                 reverse.addBatch();
             }
             if (!reversals.isEmpty()) reverse.executeBatch();
-            connection.commit();
-        } catch (SQLException failure) {
-            connection.rollback();
-            throw failure;
-        } finally {
-            connection.setAutoCommit(auto);
         }
     }
 
@@ -359,8 +424,8 @@ public final class SqliteStore implements EconomyStore {
             statement.setInt(2, limit + skip.size());
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next() && list.size() < limit) {
-                    UUID id = UUID.fromString(result.getString(1));
-                    if (!skip.contains(id)) list.add(new TopEntry(id, result.getString(2), result.getLong(3)));
+                    UUID id = uuid(result.getString(1));
+                    if (id != null && !skip.contains(id)) list.add(new TopEntry(id, result.getString(2), result.getLong(3)));
                 }
             }
         }
@@ -373,7 +438,10 @@ public final class SqliteStore implements EconomyStore {
         try (PreparedStatement statement = connection.prepareStatement("SELECT uuid, balance FROM accounts WHERE currency = ?")) {
             statement.setString(1, currency);
             try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) map.put(UUID.fromString(result.getString(1)), result.getLong(2));
+                while (result.next()) {
+                    UUID id = uuid(result.getString(1));
+                    if (id != null) map.put(id, result.getLong(2));
+                }
             }
         }
         return map;
@@ -451,16 +519,16 @@ public final class SqliteStore implements EconomyStore {
      * Moves everything a player owns to another player after an account merge: auction listings, the collect
      * box, estate listings and leases. The source keeps a note in players.name.
      */
-    public void mergeOwnership(UUID from, UUID to, String toName) throws SQLException {
-        boolean auto = connection.getAutoCommit();
-        connection.setAutoCommit(false);
-        try {
+    public void mergeOwnership(UUID from, UUID to, String toName) throws Exception {
+        transaction(() -> {
             update("UPDATE auction_listings SET seller = ?, seller_name = COALESCE(?, seller_name) WHERE seller = ?", to, toName, from);
             update("UPDATE auction_listings SET buyer = ? WHERE buyer = ?", to, null, from);
             update("UPDATE collect_box SET owner = ? WHERE owner = ?", to, null, from);
             update("UPDATE estate_listings SET owner = ?, owner_name = COALESCE(?, owner_name) WHERE owner = ?", to, toName, from);
             update("UPDATE estate_leases SET owner = ? WHERE owner = ?", to, null, from);
             update("UPDATE estate_leases SET tenant = ?, tenant_name = COALESCE(?, tenant_name) WHERE tenant = ?", to, toName, from);
+            update("UPDATE estate_deals SET buyer = ?, buyer_name = COALESCE(?, buyer_name) WHERE buyer = ?", to, toName, from);
+            update("UPDATE notes SET owner = ? WHERE owner = ?", to, null, from);
             update("UPDATE notices SET player = ? WHERE player = ?", to, null, from);
             try (PreparedStatement statement = connection.prepareStatement(
                     "UPDATE players SET name = COALESCE(name, '') || ' (merged into ' || ? || ')' WHERE uuid = ?")) {
@@ -468,13 +536,7 @@ public final class SqliteStore implements EconomyStore {
                 statement.setString(2, from.toString());
                 statement.executeUpdate();
             }
-            connection.commit();
-        } catch (SQLException failure) {
-            connection.rollback();
-            throw failure;
-        } finally {
-            connection.setAutoCommit(auto);
-        }
+        });
     }
 
     /** Runs "SET ... = to [, name = ?] WHERE ... = from"; the name parameter is only bound when the SQL has three. */
@@ -504,8 +566,8 @@ public final class SqliteStore implements EconomyStore {
         }
     }
 
-    /** Returns and deletes a player's waiting notices, oldest first. */
-    public List<Notice> takeNotices(UUID player) throws SQLException {
+    /** A player's waiting notices, oldest first. They stay stored until {@link #deleteNotices}. */
+    public List<Notice> notices(UUID player) throws SQLException {
         List<Notice> list = new ArrayList<>();
         try (PreparedStatement statement = connection.prepareStatement("SELECT id, message, args FROM notices WHERE player = ? ORDER BY id")) {
             statement.setString(1, player.toString());
@@ -513,10 +575,56 @@ public final class SqliteStore implements EconomyStore {
                 while (result.next()) list.add(new Notice(result.getLong(1), result.getString(2), decode(result.getString(3))));
             }
         }
-        if (!list.isEmpty()) try (PreparedStatement statement = connection.prepareStatement("DELETE FROM notices WHERE player = ?")) {
-            statement.setString(1, player.toString());
-            statement.executeUpdate();
+        return list;
+    }
+
+    /** Deletes notices the player has seen. */
+    public void deleteNotices(List<Notice> shown) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("DELETE FROM notices WHERE id = ?")) {
+            for (Notice notice : shown) {
+                statement.setLong(1, notice.id());
+                statement.addBatch();
+            }
+            if (!shown.isEmpty()) statement.executeBatch();
         }
+    }
+
+    // ---- economy report -------------------------------------------------------------------------------------
+
+    /** One line of the economy report: how often a kind of transaction happened and how much it moved. */
+    public record KindTotal(TransactionKind kind, long count, long entered, long left, long moved) { }
+
+    /** Accounts with money in a currency and their total. */
+    public int holders(String currency) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("SELECT COUNT(*) FROM accounts WHERE currency = ? AND balance > 0")) {
+            statement.setString(1, currency);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? result.getInt(1) : 0;
+            }
+        }
+    }
+
+    /**
+     * What happened in a currency since {@code since}, by kind of transaction: money that entered the economy (no
+     * payer), left it (no receiver) or moved between players. Reads only.
+     */
+    public List<KindTotal> totalsSince(String currency, long since) throws SQLException {
+        Map<TransactionKind, long[]> sums = new java.util.EnumMap<>(TransactionKind.class);
+        try (PreparedStatement statement = connection.prepareStatement("SELECT kind, from_uuid IS NULL, to_uuid IS NULL, COUNT(*), TOTAL(amount)"
+                + " FROM transactions WHERE ts >= ? AND currency = ? GROUP BY 1, 2, 3")) {
+            statement.setLong(1, since);
+            statement.setString(2, currency);
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    long[] sum = sums.computeIfAbsent(TransactionKind.parse(result.getString(1)), kind -> new long[4]);
+                    long amount = (long) Math.min(Long.MAX_VALUE, result.getDouble(5));
+                    sum[0] += result.getLong(4);
+                    sum[result.getInt(2) != 0 ? 1 : result.getInt(3) != 0 ? 2 : 3] += amount;
+                }
+            }
+        }
+        List<KindTotal> list = new ArrayList<>();
+        sums.forEach((kind, sum) -> list.add(new KindTotal(kind, sum[0], sum[1], sum[2], sum[3])));
         return list;
     }
 
@@ -546,8 +654,13 @@ public final class SqliteStore implements EconomyStore {
         else statement.setString(index, value.toString());
     }
 
+    /** A stored player id; null when there is none or somebody edited the row by hand. */
     private static UUID uuid(String value) {
-        return value == null ? null : UUID.fromString(value);
+        try {
+            return value == null ? null : UUID.fromString(value);
+        } catch (IllegalArgumentException broken) {
+            return null;
+        }
     }
 
     private static Transaction read(ResultSet result) throws SQLException {

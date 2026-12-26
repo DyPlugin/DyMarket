@@ -11,6 +11,7 @@ import dev.dymarket.command.ModuleStubCommand;
 import dev.dymarket.economy.Currency;
 import dev.dymarket.economy.CurrencyFormat;
 import dev.dymarket.economy.EconomyService;
+import dev.dymarket.economy.EconomyStore;
 import dev.dymarket.economy.TransactionKind;
 import dev.dymarket.economy.TransactionResult;
 import dev.dymarket.scheduler.Scheduler;
@@ -55,7 +56,7 @@ public final class AuctionModule implements AuctionService.Platform {
 
     public AuctionModule(DyMarket plugin) {
         this.plugin = plugin;
-        this.store = new AuctionStore(plugin.store());
+        this.store = new AuctionStore(plugin.store(), plugin.getLogger());
         this.service = new AuctionService(store, new EconomyBank(plugin.economy()), this, plugin.rateLimiter(), plugin::currencies,
                 System::currentTimeMillis, plugin.getLogger());
     }
@@ -101,6 +102,7 @@ public final class AuctionModule implements AuctionService.Platform {
     public void stop(boolean disabling) {
         if (sweepTask != null) sweepTask.cancel();
         sweepTask = null;
+        plugin.io().execute(service::retry);
         plugin.setModuleLoaded(MODULE, false);
         plugin.registerAdminCommand(MODULE, null);
         plugin.registerPlaceholder("ah_listings", null);
@@ -255,6 +257,100 @@ public final class AuctionModule implements AuctionService.Platform {
         return Category.of(material.name(), block, edible);
     }
 
+    /** The items inside a shulker box, another container or a bundle; empty for everything else. */
+    public static List<ItemStack> contents(ItemStack item) {
+        List<ItemStack> inside = new ArrayList<>();
+        try {
+            ItemMeta meta = item.hasItemMeta() ? item.getItemMeta() : null;
+            if (meta instanceof org.bukkit.inventory.meta.BundleMeta bundle) inside.addAll(bundle.getItems());
+            else if (meta instanceof org.bukkit.inventory.meta.BlockStateMeta block && block.hasBlockState()
+                    && block.getBlockState() instanceof org.bukkit.block.Container container)
+                inside.addAll(java.util.Arrays.asList(container.getInventory().getContents()));
+        } catch (RuntimeException | LinkageError unknown) {
+            return List.of();
+        }
+        inside.removeIf(stack -> stack == null || stack.getType() == Material.AIR);
+        return inside;
+    }
+
+    /** The materials inside an item, also in containers within it, for the blacklist; empty unless {@code auction.check-containers} is on. */
+    List<String> checkedContents(ItemStack item) {
+        if (!plugin.getConfig().getBoolean("auction.check-containers", false)) return List.of();
+        Set<String> materials = new HashSet<>();
+        collectMaterials(item, materials, 0);
+        return List.copyOf(materials);
+    }
+
+    private static void collectMaterials(ItemStack item, Set<String> into, int depth) {
+        if (depth > 8) return;
+        for (ItemStack inside : contents(item)) {
+            into.add(inside.getType().name());
+            collectMaterials(inside, into, depth + 1);
+        }
+    }
+
+    /** True when a right click on a container in the auction window shows what is inside. */
+    public boolean previews() {
+        return plugin.getConfig().getBoolean("auction.gui.preview-containers", true);
+    }
+
+    /** True when items from the collection box can go back on sale at their last price. */
+    public boolean relisting() {
+        return plugin.getConfig().getBoolean("auction.relist.enabled", true);
+    }
+
+    /** Placeholders for the reasons a listing is refused. */
+    Map<String, String> saleValues(Currency currency, int limit, ItemStack item) {
+        return Commands.values("{min}", CurrencyFormat.format(currency, service.minPrice(currency)),
+                "{max}", CurrencyFormat.format(currency, service.maxPrice(currency)), "{limit}", String.valueOf(limit),
+                "{currency}", currency.plural(), "{item}", item == null ? "" : name(item));
+    }
+
+    /**
+     * Puts items from the player's collection box back on sale at their last price, each with its own listing fee, and
+     * tells the player how many. The first refusal is explained; the items concerned stay in the box. Runs on the
+     * player's thread; {@code after} runs once everything is stored.
+     */
+    public void relist(Player player, List<CollectEntry> entries, Runnable after) {
+        int limit = limit(player), tax = taxBasisPoints(player);
+        java.util.concurrent.atomic.AtomicInteger open = new java.util.concurrent.atomic.AtomicInteger(entries.size());
+        java.util.concurrent.atomic.AtomicInteger listed = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicReference<Runnable> refusal = new java.util.concurrent.atomic.AtomicReference<>();
+        for (CollectEntry entry : entries) {
+            Currency currency = plugin.currencies().get(entry.currency());
+            ItemStack item = decode(entry.item());
+            long fee = currency == null ? 0 : fee(player, currency, entry.price());
+            java.util.function.Consumer<AuctionService.Outcome> done = outcome -> {
+                if (outcome.ok()) listed.incrementAndGet();
+                else refusal.compareAndSet(null, () -> relistFailure(player, outcome, currency, limit, item, fee));
+                if (open.decrementAndGet() > 0) return;
+                if (listed.get() > 0) {
+                    Commands.used(plugin, player, "ah-sell");
+                    Commands.reply(plugin, player, "auction.relisted", Commands.values("{count}", String.valueOf(listed.get())));
+                }
+                if (refusal.get() != null) refusal.get().run();
+                after.run();
+            };
+            if (item == null || currency == null) {
+                done.accept(AuctionService.Outcome.of(item == null ? AuctionService.Result.UNREADABLE : AuctionService.Result.UNKNOWN_CURRENCY));
+                continue;
+            }
+            service.relist(new AuctionService.SellRequest(player.getUniqueId(), player.getName(), currency.id(), entry.price(), item.getAmount(),
+                    item.getAmount(), item.getType().name(), lore(item), limit, tax, item.clone(), () -> null, fee, checkedContents(item)), entry, done);
+        }
+    }
+
+    private void relistFailure(Player player, AuctionService.Outcome outcome, Currency currency, int limit, ItemStack item, long fee) {
+        if (outcome.result() == AuctionService.Result.FEE_FAILED) {
+            Map<String, String> values = Commands.money(currency, fee);
+            values.put("{fee}", CurrencyFormat.format(currency, fee));
+            values.put("{balance}", CurrencyFormat.format(currency, outcome.payment() == null ? 0 : outcome.payment().balance()));
+            Commands.reply(plugin, player, "auction.fee-too-high", values);
+            return;
+        }
+        failure(player, outcome, currency == null ? Commands.values("{currency}", "?") : saleValues(currency, limit, item));
+    }
+
     /** True when the category filter button is shown in the auction window. */
     public boolean categories() {
         return plugin.getConfig().getBoolean("auction.gui.categories", true);
@@ -312,23 +408,20 @@ public final class AuctionModule implements AuctionService.Platform {
     }
 
     @Override
-    public boolean give(UUID id, byte[] data) {
+    public AuctionService.Given give(UUID id, byte[] data) {
         Player player = Bukkit.getPlayer(id);
-        if (player == null || !player.isOnline()) return false;
+        if (player == null || !player.isOnline()) return AuctionService.Given.GONE;
         ItemStack item = decode(data);
-        if (item == null || !fits(player.getInventory(), item)) return false;
+        if (item == null) return AuctionService.Given.UNREADABLE;
+        if (!fits(player.getInventory(), item)) return AuctionService.Given.FULL;
         Map<Integer, ItemStack> left = player.getInventory().addItem(item);
         for (ItemStack rest : left.values()) player.getWorld().dropItemNaturally(player.getLocation(), rest);
-        return true;
+        return AuctionService.Given.DONE;
     }
 
     @Override
-    public void giveOrDrop(UUID id, byte[] data) {
-        Player player = Bukkit.getPlayer(id);
-        ItemStack item = decode(data);
-        if (player == null || item == null) return;
-        for (ItemStack rest : player.getInventory().addItem(item).values())
-            player.getWorld().dropItemNaturally(player.getLocation(), rest);
+    public void save(UUID id) {
+        Commands.savePlayer(plugin, Bukkit.getPlayer(id));
     }
 
     @Override
@@ -366,6 +459,7 @@ public final class AuctionModule implements AuctionService.Platform {
         ItemStack item = icon(listing);
         if (item == null) {
             listing.describe("UNKNOWN", "?", "");
+            listing.unreadable(true);
             return;
         }
         String material = item.getType().name();
@@ -473,6 +567,7 @@ public final class AuctionModule implements AuctionService.Platform {
             case EMPTY -> "auction.collect-empty";
             case INVENTORY_FULL -> "auction.collect-full";
             case PRICE_CHANGED -> "auction.price-changed-buy";
+            case UNREADABLE -> "auction.unreadable";
             case PAYMENT_FAILED, FEE_FAILED -> null;
             default -> "general.storage-error";
         };
@@ -505,7 +600,7 @@ public final class AuctionModule implements AuctionService.Platform {
 
     // ---- Bank -----------------------------------------------------------------------------------------------------
 
-    /** Purchases through the economy core: the buyer pays the seller's share as AH_SALE and the tax as AH_TAX. */
+    /** Purchases through the economy core: one AH_SALE line from buyer to seller, and one AH_TAX line for the tax. */
     static final class EconomyBank implements AuctionService.Bank {
         private final EconomyService economy;
 
@@ -514,24 +609,17 @@ public final class AuctionModule implements AuctionService.Platform {
         }
 
         @Override
-        public TransactionResult charge(UUID buyer, Currency currency, long price, long tax, String note) {
-            // The seller's share and the tax leave the buyer's account in one step, or not at all.
-            return economy.charge(buyer, currency, price - tax, TransactionKind.AH_SALE, tax, TransactionKind.AH_TAX, note, note);
+        public TransactionResult purchase(UUID buyer, UUID seller, Currency currency, long price, long tax, String note, EconomyStore.Work work)
+                throws Exception {
+            List<EconomyService.Move> moves = new ArrayList<>();
+            if (price > tax) moves.add(new EconomyService.Move(buyer, seller, currency, price - tax, TransactionKind.AH_SALE, note, false, false));
+            if (tax > 0) moves.add(EconomyService.Move.take(buyer, currency, tax, TransactionKind.AH_TAX, note));
+            return economy.settle(moves, work);
         }
 
         @Override
-        public TransactionResult fee(UUID seller, Currency currency, long amount, String note) {
-            return economy.withdraw(seller, currency, amount, TransactionKind.AH_FEE, note);
-        }
-
-        @Override
-        public TransactionResult credit(UUID seller, Currency currency, long amount, String note) {
-            return economy.deposit(seller, currency, amount, TransactionKind.AH_SALE, note);
-        }
-
-        @Override
-        public TransactionResult refund(UUID buyer, Currency currency, long amount, String note) {
-            return economy.deposit(buyer, currency, amount, TransactionKind.REFUND, note);
+        public TransactionResult fee(UUID seller, Currency currency, long amount, String note, EconomyStore.Work work) throws Exception {
+            return economy.settle(amount > 0 ? List.of(EconomyService.Move.take(seller, currency, amount, TransactionKind.AH_FEE, note)) : List.of(), work);
         }
     }
 }

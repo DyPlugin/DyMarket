@@ -66,7 +66,7 @@ public class ModrinthUpdateChecker {
     private void check() {
         if (!checking.compareAndSet(false, true)) return;
         String current = plugin.getDescription().getVersion();
-        String game = plugin.getServer().getBukkitVersion().split("-", 2)[0];
+        String game = gameVersion(plugin.getServer().getBukkitVersion());
         String name = plugin.getServer().getName().toLowerCase(java.util.Locale.ROOT);
         String loader = name.contains("folia") ? "folia" : name.contains("purpur") ? "purpur" : name.contains("paper") ? "paper"
                 : name.contains("spigot") ? "spigot" : "bukkit";
@@ -153,7 +153,19 @@ public class ModrinthUpdateChecker {
 
     record Release(String version, String url) { }
 
-    private static int compareVersions(String left, String right) {
+    /** "26.4.1" from "26.4.1-R0.1-SNAPSHOT" (Spigot, older Paper) and from "26.4.1.build.12-stable" (Paper since 26.1). */
+    static String gameVersion(String bukkitVersion) {
+        Matcher matcher = Pattern.compile("^\\d+(?:\\.\\d+){1,2}").matcher(bukkitVersion);
+        return matcher.find() ? matcher.group() : bukkitVersion.split("-", 2)[0];
+    }
+
+    /**
+     * Above zero when {@code left} is newer. A stable release is newer than every beta, whatever the numbers say:
+     * 1.0.0 followed 1.2.0-BETA. Two stable releases, or two betas, compare by their numbers.
+     */
+    static int compareVersions(String left, String right) {
+        boolean leftStable = stabilityRank(left) == STABLE;
+        if (leftStable != (stabilityRank(right) == STABLE)) return leftStable ? 1 : -1;
         int[] leftCore = versionCore(left);
         int[] rightCore = versionCore(right);
         for (int i = 0; i < Math.max(leftCore.length, rightCore.length); i++) {
@@ -186,6 +198,8 @@ public class ModrinthUpdateChecker {
         return trimmed;
     }
 
+    private static final int STABLE = 3;
+
     private static int stabilityRank(String version) {
         String lower = version.toLowerCase(java.util.Locale.ROOT);
         if (lower.contains("snapshot") || lower.contains("dev")) {
@@ -197,6 +211,6 @@ public class ModrinthUpdateChecker {
         if (lower.contains("beta")) {
             return 2;
         }
-        return 3;
+        return STABLE;
     }
 }

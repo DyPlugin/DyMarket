@@ -48,4 +48,15 @@ class CategoryTest {
         assertEquals(3, AuctionModule.fee(MONEY, 99, 0, 3.5), "rounded down");
         assertEquals(0, AuctionModule.fee(MONEY, 10_000, -1, -1), "negative values do nothing");
     }
+
+    @Test void newerItemsHaveACategory() {
+        assertEquals(Category.POTIONS, Category.of("TIPPED_ARROW", false, false));
+        assertEquals(Category.COMBAT, Category.of("ARROW", false, false));
+        assertEquals(Category.COMBAT, Category.of("IRON_SPEAR", false, false));
+        assertEquals(Category.COMBAT, Category.of("COPPER_NAUTILUS_ARMOR", false, false));
+        assertEquals(Category.COMBAT, Category.of("WOLF_ARMOR", false, false));
+        assertEquals(Category.COMBAT, Category.of("WIND_CHARGE", false, false));
+        assertEquals(Category.TOOLS, Category.of("WHITE_HARNESS", false, false));
+        assertEquals(Category.TOOLS, Category.of("SADDLE", false, false));
+    }
 }

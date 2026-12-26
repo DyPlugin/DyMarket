@@ -44,7 +44,13 @@ public final class RateLimiter {
         }
     }
 
-    public void forget(UUID player) {
-        buckets.keySet().removeIf(key -> key.player().equals(player));
+    /** Drops buckets nobody touched for a minute; they are full again and count nothing. */
+    public void prune() {
+        long now = clock.getAsLong();
+        buckets.values().removeIf(bucket -> {
+            synchronized (bucket) {
+                return now - bucket.updated > 60_000L;
+            }
+        });
     }
 }

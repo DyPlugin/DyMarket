@@ -4,23 +4,37 @@ import dev.dymarket.economy.TransactionResult.Status;
 import dev.dymarket.storage.IoThread;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
  * Balances in memory, written behind to storage. Thread-safe: each account is changed only while holding its
- * monitor, and a transfer takes both monitors in UUID order, so no two operations can interleave on one account
- * and no lock order can deadlock. No operation leaves a balance below zero or above the currency's maximum;
- * such operations fail without changing anything. Every change is logged as a {@link Transaction}.
+ * monitor, and a change that touches several accounts takes the monitors in UUID order, so no two operations can
+ * interleave on one account and no lock order can deadlock. No operation leaves a balance below zero or above the
+ * currency's maximum; such operations fail without changing anything. Every change is logged as a {@link Transaction}.
+ *
+ * <p>Two rules keep the file on disk correct at any moment, also after a crash:
+ * <ul>
+ * <li>Changes hold the read side of {@code cut}; a save takes its copies under the write side. A save therefore holds
+ * a payment completely (both balances, the log line, the reversal mark) or not at all.</li>
+ * <li>A payment that belongs to something else in storage (a sold listing, a lease) goes through {@link #settle}: the
+ * payment and the storage change are one database transaction.</li>
+ * </ul>
+ * All saving happens on DyMarket-IO.
  */
 public class EconomyService {
     /** Asked before every change (for {@code BalanceChangeEvent}); false cancels it. Delta is signed. */
@@ -28,23 +42,53 @@ public class EconomyService {
         boolean allow(UUID player, Currency currency, long delta, TransactionKind kind);
     }
 
+    /**
+     * One line of a joined payment (see {@link #settle}). A null side means money entering or leaving the economy.
+     *
+     * @param giveBack the receiver gets their own money back: the maximum balance and a cancelled change event do not stop it
+     * @param upTo     moves what the payer has and the receiver can hold; a line with nothing to move is skipped
+     */
+    public record Move(UUID from, UUID to, Currency currency, long amount, TransactionKind kind, String note, boolean giveBack, boolean upTo) {
+        /** Stands for the payer's whole balance (account merges). */
+        private static final long ALL = -1;
+
+        public static Move take(UUID from, Currency currency, long amount, TransactionKind kind, String note) {
+            return new Move(from, null, currency, amount, kind, note, false, false);
+        }
+
+        public static Move give(UUID to, Currency currency, long amount, TransactionKind kind, String note) {
+            return new Move(null, to, currency, amount, kind, note, false, false);
+        }
+
+        public static Move giveBack(UUID to, Currency currency, long amount, TransactionKind kind, String note) {
+            return new Move(null, to, currency, amount, kind, note, true, false);
+        }
+
+        public static Move upTo(UUID from, UUID to, Currency currency, long amount, TransactionKind kind, String note) {
+            return new Move(from, to, currency, amount, kind, note, false, true);
+        }
+    }
+
+    /** What a joined payment changed in memory, to finish or undo it. */
+    private record Step(Account from, Account to, Currency currency, long amount) { }
+
     private final EconomyStore store;
     private final IoThread io;
     private final Logger logger;
     private volatile CurrencyRegistry currencies;
     private final Map<UUID, Account> accounts = new ConcurrentHashMap<>();
+    /** Accounts with changes that are not on disk yet; a save looks at these only. */
+    private final Set<Account> dirty = ConcurrentHashMap.newKeySet();
     private final ConcurrentLinkedQueue<Transaction> pending = new ConcurrentLinkedQueue<>();
     /** Logged but not yet written transactions, by id, so rollback and the log see them at once. */
     private final Map<String, Transaction> unsaved = new ConcurrentHashMap<>();
-    private final Map<String, String> unsavedExternal = new ConcurrentHashMap<>();
     /** Original transaction id to the id of the transaction that reversed it, not yet written. */
     private final Map<String, String> reversals = new ConcurrentHashMap<>();
     private final Map<String, ExternalEconomy> externals = new ConcurrentHashMap<>();
-    private final Object externalLock = new Object();
     private final Object rollbackLock = new Object();
-    private final Object flushLock = new Object();
-    /** Accounts taken by the flush that is writing now (see {@link #evictIdle}). */
-    private final java.util.Set<Account> writing = ConcurrentHashMap.newKeySet();
+    private final ReentrantReadWriteLock cut = new ReentrantReadWriteLock();
+    /** Set under the write side of {@code cut} before the last save: later changes would be lost, so they are refused. */
+    private boolean closed;
     private volatile ChangeGuard guard = (player, currency, delta, kind) -> true;
     private volatile Consumer<Transaction> listener = transaction -> { };
 
@@ -75,15 +119,19 @@ public class EconomyService {
             account.touch();
             return account;
         }
-        EconomyStore.StoredAccount stored;
         try {
-            stored = io.call(() -> store.loadAccount(id));
+            // Added on the IO thread, where accounts are also dropped, so an old copy can never replace a newer one.
+            return io.call(() -> {
+                Account existing = accounts.get(id);
+                if (existing != null) return existing;
+                EconomyStore.StoredAccount stored = store.loadAccount(id);
+                Account created = new Account(id, stored == null ? null : stored.name(), stored == null ? null : stored.balances(), dirty);
+                existing = accounts.putIfAbsent(id, created);
+                return existing != null ? existing : created;
+            });
         } catch (Exception failure) {
             throw new IllegalStateException("Could not load the account of " + id + ": " + failure.getMessage(), failure);
         }
-        Account created = new Account(id, stored == null ? null : stored.name(), stored == null ? null : stored.balances());
-        Account existing = accounts.putIfAbsent(id, created);
-        return existing != null ? existing : created;
     }
 
     /** The account when it is already in memory, else null. Never touches storage. */
@@ -99,17 +147,16 @@ public class EconomyService {
     public void ensure(UUID id, String name) {
         while (true) {
             Account account = account(id);
-            synchronized (account) {
-                // Dropped from memory between the lookup and the lock: load it again, or the change would be lost.
-                if (account.evicted()) continue;
+            TransactionResult result = locked(List.of(account), () -> {
                 if (name != null && !name.equals(account.name())) {
                     account.name(name);
                     account.dirty(true);
                 }
                 for (Currency currency : currencies.all())
                     if (!currency.external() && !account.has(currency.id())) account.put(currency, currency.startingBalance());
-                return;
-            }
+                return TransactionResult.success(0, List.of());
+            });
+            if (result != null) return;
         }
     }
 
@@ -152,78 +199,24 @@ public class EconomyService {
     }
 
     /**
-     * Moves up to {@code amount}: when the payer has less (or the receiver would pass the maximum), only what fits is
-     * moved. Used for refunds that should pay what they can instead of nothing. {@code balance} in the result is the
-     * payer's new balance; the transaction says how much was moved.
-     */
-    public TransactionResult transferUpTo(UUID from, UUID to, Currency currency, long amount, TransactionKind kind, String note) {
-        if (currency == null) return TransactionResult.of(Status.UNKNOWN_CURRENCY);
-        if (currency.external()) {
-            long available = Math.min(amount, balance(from, currency));
-            if (available <= 0) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, 0);
-            return move(from, to, currency, available, kind, note, null, false);
-        }
-        return move(from, to, currency, amount, kind, note, null, true);
-    }
-
-    /**
-     * Takes a price made of two parts in one step: {@code share} (logged as {@code shareKind}, it goes on to a seller
-     * later) and {@code tax} (logged as {@code taxKind}, it leaves the economy). Either both parts are taken or
-     * nothing is, so a payment can never stop half way. Zero parts are skipped.
-     */
-    public TransactionResult charge(UUID from, Currency currency, long share, TransactionKind shareKind, long tax, TransactionKind taxKind,
-                                    String note, String taxNote) {
-        if (currency == null) return TransactionResult.of(Status.UNKNOWN_CURRENCY);
-        if (share < 0 || tax < 0 || share + tax <= 0) return TransactionResult.of(Status.INVALID_AMOUNT);
-        if (share > 0 && !guard.allow(from, currency, -share, shareKind)) return TransactionResult.of(Status.CANCELLED);
-        if (tax > 0 && !guard.allow(from, currency, -tax, taxKind)) return TransactionResult.of(Status.CANCELLED);
-        if (currency.external()) {
-            TransactionResult paid = share > 0 ? moveExternal(from, null, currency, share, shareKind, note, null) : null;
-            if (paid != null && !paid.success()) return paid;
-            if (tax <= 0) return paid;
-            TransactionResult taxed = moveExternal(from, null, currency, tax, taxKind, taxNote, null);
-            if (!taxed.success() && paid != null) moveExternal(null, from, currency, share, TransactionKind.REFUND, note + " refund", null);
-            return taxed.success() && paid != null ? TransactionResult.success(taxed.balance(), concat(paid.transactions(), taxed.transactions())) : taxed;
-        }
-        while (true) {
-            Account account = loadOrNull(from);
-            if (account == null) return TransactionResult.of(Status.UNAVAILABLE);
-            List<Transaction> logged = new ArrayList<>();
-            long after;
-            synchronized (account) {
-                if (account.evicted()) continue;
-                long before = account.get(currency);
-                long total = share + tax;
-                if (before < total) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, before);
-                after = before - total;
-                account.put(currency, after);
-                long now = System.currentTimeMillis();
-                if (share > 0) logged.add(new Transaction(Transaction.newId(), now, shareKind, currency.id(), from, null, share,
-                        before - share, 0, note, null, null));
-                if (tax > 0) logged.add(new Transaction(Transaction.newId(), now, taxKind, currency.id(), from, null, tax,
-                        after, 0, taxNote, null, null));
-                logged.forEach(this::record);
-            }
-            logged.forEach(listener);
-            return TransactionResult.success(after, logged);
-        }
-    }
-
-    /**
      * A deposit with an external id (a web store order). The same id is applied once: a second call returns
-     * {@code ALREADY_APPLIED} and changes nothing. Checks storage, so call it off the server threads.
+     * {@code ALREADY_APPLIED} and changes nothing. A success is already on disk; when it could not be written nothing
+     * changes and the result is {@code UNAVAILABLE}, so the store can send the order again. Waits for storage, so call
+     * it off the server threads.
      */
     public TransactionResult give(UUID to, Currency currency, long amount, TransactionKind kind, String note, String externalId) {
         if (externalId == null || externalId.isBlank()) return move(null, to, currency, amount, kind, note, null, false);
-        synchronized (externalLock) {
-            try {
-                if (unsavedExternal.containsKey(externalId) || io.call(() -> store.externalIdExists(externalId)))
-                    return TransactionResult.of(Status.ALREADY_APPLIED);
-            } catch (Exception failure) {
-                logger.warning("Could not check transaction id " + externalId + ": " + failure.getMessage());
-                return TransactionResult.of(Status.UNAVAILABLE);
-            }
-            return move(null, to, currency, amount, kind, note, externalId, false);
+        return deliver(List.of(Move.give(to, currency, amount, kind, note)), externalId);
+    }
+
+    /** Like {@link #give} for several lines that belong to one external id: all of them arrive or none. */
+    public TransactionResult deliver(List<Move> moves, String externalId) {
+        try {
+            return io.call(() -> store.externalIdExists(externalId) ? TransactionResult.of(Status.ALREADY_APPLIED)
+                    : settleNow(moves, externalId, null));
+        } catch (Exception failure) {
+            logger.warning("Could not deliver transaction id " + externalId + ": " + failure.getMessage());
+            return TransactionResult.of(Status.UNAVAILABLE);
         }
     }
 
@@ -245,23 +238,13 @@ public class EconomyService {
             before = current.get(currency);
         }
         if (before != amount && !guard.allow(id, currency, amount - before, TransactionKind.SET)) return TransactionResult.of(Status.CANCELLED);
-        while (true) {
-            Account account = loadOrNull(id);
-            if (account == null) return TransactionResult.of(Status.UNAVAILABLE);
-            Transaction logged;
-            synchronized (account) {
-                if (account.evicted()) continue;
-                long old = account.get(currency);
-                if (old == amount) return TransactionResult.success(amount, List.of());
-                account.put(currency, amount);
-                boolean up = amount > old;
-                logged = new Transaction(Transaction.newId(), System.currentTimeMillis(), TransactionKind.SET, currency.id(),
-                        up ? null : id, up ? id : null, Math.abs(amount - old), up ? 0 : amount, up ? amount : 0, note, null, null);
-                record(logged);
-            }
-            listener.accept(logged);
-            return TransactionResult.success(amount, List.of(logged));
-        }
+        return change(id, account -> {
+            long old = account.get(currency);
+            if (old == amount) return TransactionResult.success(amount, List.of());
+            if (amount > old && !account.fits(currency, amount - old)) return TransactionResult.of(Status.MAX_BALANCE, old);
+            account.put(currency, amount);
+            return TransactionResult.success(amount, List.of(record(difference(id, currency, old, amount, TransactionKind.SET, note))));
+        });
     }
 
     /**
@@ -270,26 +253,21 @@ public class EconomyService {
      */
     public boolean importBalance(UUID id, String name, Currency currency, long amount) {
         if (currency == null || currency.external() || amount < 0) return false;
-        while (true) {
-            Account account = loadOrNull(id);
-            if (account == null) return false;
-            Transaction logged;
-            synchronized (account) {
-                if (account.evicted()) continue;
-                long old = account.get(currency);
-                if (old != 0 && old != currency.startingBalance()) return false;
-                long value = Math.min(amount, currency.maxBalance());
-                if (name != null && account.name() == null) account.name(name);
-                account.put(currency, value);
-                if (old == value) return true;
-                boolean up = value > old;
-                logged = new Transaction(Transaction.newId(), System.currentTimeMillis(), TransactionKind.IMPORT, currency.id(),
-                        up ? null : id, up ? id : null, Math.abs(value - old), up ? 0 : value, up ? value : 0, "import", null, null);
-                record(logged);
-            }
-            listener.accept(logged);
-            return true;
-        }
+        return change(id, account -> {
+            long old = account.get(currency);
+            if (old != 0 && old != currency.startingBalance()) return TransactionResult.of(Status.ALREADY_APPLIED);
+            long value = Math.min(amount, currency.maxBalance());
+            if (name != null && account.name() == null) account.name(name);
+            account.put(currency, value);
+            if (old == value) return TransactionResult.success(value, List.of());
+            return TransactionResult.success(value, List.of(record(difference(id, currency, old, value, TransactionKind.IMPORT, "import"))));
+        }).success();
+    }
+
+    private static Transaction difference(UUID id, Currency currency, long old, long value, TransactionKind kind, String note) {
+        boolean up = value > old;
+        return new Transaction(Transaction.newId(), System.currentTimeMillis(), kind, currency.id(), up ? null : id, up ? id : null,
+                Math.abs(value - old), up ? 0 : value, up ? value : 0, note, null, null);
     }
 
     /**
@@ -299,39 +277,47 @@ public class EconomyService {
     public TransactionResult convert(UUID id, Currency from, long fromAmount, Currency to, long toAmount, String note) {
         if (from == null || to == null) return TransactionResult.of(Status.UNKNOWN_CURRENCY);
         if (fromAmount <= 0 || toAmount <= 0 || from.id().equals(to.id())) return TransactionResult.of(Status.INVALID_AMOUNT);
-        if (!guard.allow(id, from, -fromAmount, TransactionKind.EXCHANGE) || !guard.allow(id, to, toAmount, TransactionKind.EXCHANGE))
-            return TransactionResult.of(Status.CANCELLED);
         if (from.external() || to.external()) {
             TransactionResult taken = move(id, null, from, fromAmount, TransactionKind.EXCHANGE, note, null, false);
             if (!taken.success()) return taken;
             TransactionResult added = move(null, id, to, toAmount, TransactionKind.EXCHANGE, note, null, false);
             if (added.success()) return TransactionResult.success(added.balance(), concat(taken.transactions(), added.transactions()));
-            move(null, id, from, fromAmount, TransactionKind.REFUND, "exchange failed", null, false);
+            returnTo(id, from, fromAmount, "exchange failed");
             return added;
         }
-        while (true) {
-            Account account = loadOrNull(id);
-            if (account == null) return TransactionResult.of(Status.UNAVAILABLE);
-            List<Transaction> logged = new ArrayList<>();
-            long result;
-            synchronized (account) {
-                if (account.evicted()) continue;
-                long fromBalance = account.get(from), toBalance = account.get(to);
-                if (fromBalance < fromAmount) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, fromBalance);
-                if (toBalance > to.maxBalance() - toAmount) return TransactionResult.of(Status.MAX_BALANCE, toBalance);
-                account.put(from, fromBalance - fromAmount);
-                account.put(to, toBalance + toAmount);
-                long now = System.currentTimeMillis();
-                logged.add(new Transaction(Transaction.newId(), now, TransactionKind.EXCHANGE, from.id(), id, null, fromAmount,
-                        fromBalance - fromAmount, 0, note, null, null));
-                logged.add(new Transaction(Transaction.newId(), now, TransactionKind.EXCHANGE, to.id(), null, id, toAmount,
-                        0, toBalance + toAmount, note, null, null));
-                logged.forEach(this::record);
-                result = toBalance + toAmount;
-            }
-            logged.forEach(listener);
-            return TransactionResult.success(result, logged);
+        if (!guard.allow(id, from, -fromAmount, TransactionKind.EXCHANGE) || !guard.allow(id, to, toAmount, TransactionKind.EXCHANGE))
+            return TransactionResult.of(Status.CANCELLED);
+        return change(id, account -> {
+            long fromBalance = account.get(from), toBalance = account.get(to);
+            if (fromBalance < fromAmount) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, fromBalance);
+            if (!account.fits(to, toAmount)) return TransactionResult.of(Status.MAX_BALANCE, toBalance);
+            account.put(from, fromBalance - fromAmount);
+            account.put(to, toBalance + toAmount);
+            long now = System.currentTimeMillis();
+            Transaction taken = record(new Transaction(Transaction.newId(), now, TransactionKind.EXCHANGE, from.id(), id, null, fromAmount,
+                    fromBalance - fromAmount, 0, note, null, null));
+            Transaction added = record(new Transaction(Transaction.newId(), now, TransactionKind.EXCHANGE, to.id(), null, id, toAmount,
+                    0, toBalance + toAmount, note, null, null));
+            return TransactionResult.success(toBalance + toAmount, List.of(taken, added));
+        });
+    }
+
+    /** Gives a player their own money back. Nothing stops it: neither the maximum balance nor a cancelled change event. */
+    private void returnTo(UUID id, Currency currency, long amount, String note) {
+        guard.allow(id, currency, amount, TransactionKind.REFUND);
+        TransactionResult result;
+        if (currency.external()) {
+            result = moveExternal(null, id, currency, amount, TransactionKind.REFUND, note, null);
+        } else {
+            result = change(id, account -> {
+                long after = account.get(currency) + amount;
+                account.put(currency, after);
+                return TransactionResult.success(after, List.of(record(new Transaction(Transaction.newId(), System.currentTimeMillis(),
+                        TransactionKind.REFUND, currency.id(), null, id, amount, 0, after, note, null, null))));
+            });
         }
+        if (!result.success()) logger.severe("Could not return " + CurrencyFormat.format(currency, amount) + " to " + id + " ("
+                + note + "): " + result.status() + ". Give it by hand.");
     }
 
     /**
@@ -340,6 +326,8 @@ public class EconomyService {
      */
     public TransactionResult rollback(String id, boolean force) {
         synchronized (rollbackLock) {
+            // The mark is looked up before storage is read: a save may write it and drop it from memory in between.
+            if (reversals.containsKey(id)) return TransactionResult.of(Status.ALREADY_REVERSED);
             Transaction original = unsaved.get(id);
             try {
                 if (original == null) original = io.call(() -> store.transaction(id));
@@ -348,74 +336,229 @@ public class EconomyService {
                 return TransactionResult.of(Status.UNAVAILABLE);
             }
             if (original == null) return TransactionResult.of(Status.NOT_FOUND);
-            if (original.reversedBy() != null || reversals.containsKey(id)) return TransactionResult.of(Status.ALREADY_REVERSED);
+            if (original.reversedBy() != null) return TransactionResult.of(Status.ALREADY_REVERSED);
+            // The banknote still pays out, or already did: giving its money back as well would double it.
+            if (original.kind() == TransactionKind.NOTE && original.to() == null) return TransactionResult.of(Status.NOT_REVERSIBLE);
             Currency currency = currencies.get(original.currency());
             if (currency == null) return TransactionResult.of(Status.UNKNOWN_CURRENCY);
-            TransactionResult result = move(original.to(), original.from(), currency, original.amount(), TransactionKind.ROLLBACK,
-                    "rollback " + id, null, force);
-            if (result.success()) {
-                String reversal = result.transaction().id();
-                reversals.put(id, reversal);
-                unsaved.computeIfPresent(id, (key, value) -> value.withReversedBy(reversal));
-            }
-            return result;
+            return move(original.to(), original.from(), currency, original.amount(), TransactionKind.ROLLBACK, "rollback " + id, id, force);
         }
     }
 
     /**
-     * Moves every internal balance of {@code from} to {@code to} and leaves {@code from} at zero, one
-     * {@code MERGE} transaction per currency. Fails without changes when any sum would pass the maximum.
+     * Moves every internal balance of {@code from} to {@code to} and leaves {@code from} at zero, one {@code MERGE}
+     * transaction per currency. {@code work} moves what else the player owns; money and belongings change hands in one
+     * database transaction. Fails without changes when any sum would pass the maximum.
      */
-    public TransactionResult merge(UUID from, UUID to) {
+    public TransactionResult merge(UUID from, UUID to, EconomyStore.Work work) throws Exception {
         if (from.equals(to)) return TransactionResult.of(Status.SAME_ACCOUNT);
-        while (true) {
-            Account source = loadOrNull(from), target = loadOrNull(to);
-            if (source == null || target == null) return TransactionResult.of(Status.UNAVAILABLE);
-            List<Transaction> logged = new ArrayList<>();
-            TransactionResult result = withLocks(source, target, () -> {
-                if (source.evicted() || target.evicted()) return null;
-                for (Currency currency : currencies.all()) {
-                    if (currency.external()) continue;
-                    if (target.get(currency) > currency.maxBalance() - source.get(currency))
-                        return TransactionResult.of(Status.MAX_BALANCE);
+        List<Move> moves = new ArrayList<>();
+        for (Currency currency : currencies.all())
+            if (!currency.external()) moves.add(new Move(from, to, currency, Move.ALL, TransactionKind.MERGE, "merge", false, false));
+        return settle(moves, work);
+    }
+
+    // ---- joined payments ------------------------------------------------------------------------------------
+
+    /**
+     * Makes a payment together with the storage change it belongs to. The payer is charged first, then balances, log
+     * lines and {@code work} (may be null) are written in one database transaction, and only then the receivers get
+     * the money. A refusal (not enough money, maximum balance, cancelled) changes nothing and does not run
+     * {@code work}. When {@code work} or the disk fails, the payment is undone and the exception comes out here.
+     *
+     * <p>A currency kept by another plugin cannot take part in the database transaction: the other plugin moves the
+     * money first and is asked to move it back when the write fails.
+     */
+    public TransactionResult settle(List<Move> moves, EconomyStore.Work work) throws Exception {
+        return io.call(() -> settleNow(moves, null, work));
+    }
+
+    private TransactionResult settleNow(List<Move> moves, String externalId, EconomyStore.Work work) throws Exception {
+        boolean external = false;
+        for (Move move : moves) {
+            if (move.currency() == null) return TransactionResult.of(Status.UNKNOWN_CURRENCY);
+            if (move.amount() <= 0 && move.amount() != Move.ALL || move.from() == null && move.to() == null)
+                return TransactionResult.of(Status.INVALID_AMOUNT);
+            if (move.from() != null && move.from().equals(move.to())) return TransactionResult.of(Status.SAME_ACCOUNT);
+            external |= move.currency().external();
+        }
+        for (Move move : moves) {
+            if (move.amount() == Move.ALL) continue;
+            if (move.from() != null && !guard.allow(move.from(), move.currency(), -move.amount(), move.kind()) && !move.giveBack())
+                return TransactionResult.of(Status.CANCELLED);
+            if (move.to() != null && !guard.allow(move.to(), move.currency(), move.amount(), move.kind()) && !move.giveBack())
+                return TransactionResult.of(Status.CANCELLED);
+        }
+        if (external) return settleExternal(moves, externalId, work);
+        List<Step> steps = new ArrayList<>();
+        List<Transaction> logged = new ArrayList<>();
+        TransactionResult result;
+        do {
+            Map<UUID, Account> involved = new TreeMap<>();
+            for (Move move : moves) for (UUID id : new UUID[] {move.from(), move.to()}) {
+                if (id == null || involved.containsKey(id)) continue;
+                Account account = loadOrNull(id);
+                if (account == null) return TransactionResult.of(Status.UNAVAILABLE);
+                involved.put(id, account);
+            }
+            result = locked(involved.values(), () -> {
+                for (Move move : moves) {
+                    TransactionResult refused = apply(move, involved, externalId, steps, logged);
+                    if (refused == null) continue;
+                    undo(steps);
+                    return refused.status() == Status.INSUFFICIENT_FUNDS
+                            ? TransactionResult.of(refused.status(), involved.get(move.from()).get(move.currency())) : refused;
                 }
-                long now = System.currentTimeMillis();
-                for (Currency currency : currencies.all()) {
-                    if (currency.external()) continue;
-                    long amount = source.get(currency);
-                    source.put(currency, 0);
-                    if (amount <= 0) continue;
-                    long after = target.get(currency) + amount;
-                    target.put(currency, after);
-                    Transaction transaction = new Transaction(Transaction.newId(), now, TransactionKind.MERGE, currency.id(), from, to,
-                            amount, 0, after, "merge", null, null);
-                    record(transaction);
-                    logged.add(transaction);
-                }
-                return TransactionResult.success(0, logged);
+                return TransactionResult.success(0, List.of());
             });
-            if (result == null) continue;
-            logged.forEach(listener);
-            return result;
+        } while (result == null);
+        if (!result.success()) return result;
+        try {
+            write(logged, work);
+        } catch (Throwable failure) {
+            undo(steps);
+            throw failure;
+        }
+        for (Step step : steps) {
+            if (step.to() == null) continue;
+            synchronized (step.to()) {
+                step.to().arrive(step.currency(), step.amount());
+            }
+        }
+        logged.forEach(this::tell);
+        Transaction first = logged.isEmpty() ? null : logged.get(0);
+        return TransactionResult.success(first == null ? 0 : first.from() != null ? first.fromAfter() : first.toAfter(), logged);
+    }
+
+    /** Takes one line's money and promises it to the receiver; null when done, else why not. Caller holds the locks. */
+    private TransactionResult apply(Move move, Map<UUID, Account> involved, String externalId, List<Step> steps, List<Transaction> logged) {
+        Account from = move.from() == null ? null : involved.get(move.from()), to = move.to() == null ? null : involved.get(move.to());
+        Currency currency = move.currency();
+        long amount = move.amount();
+        if (from != null) {
+            long has = from.get(currency);
+            if (amount == Move.ALL) {
+                from.put(currency, has);
+                if (has <= 0) return null;
+                amount = has;
+            }
+            if (has < amount) {
+                if (!move.upTo()) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, has);
+                amount = has;
+            }
+        }
+        if (to != null && !move.giveBack() && !to.fits(currency, amount)) {
+            if (!move.upTo()) return TransactionResult.of(Status.MAX_BALANCE, to.get(currency));
+            amount = to.room(currency);
+        }
+        if (amount <= 0) return null;
+        if (from != null) from.put(currency, from.get(currency) - amount);
+        if (to != null) to.reserve(currency, amount);
+        steps.add(new Step(from, to, currency, amount));
+        logged.add(new Transaction(Transaction.newId(), System.currentTimeMillis(), move.kind(), currency.id(), move.from(), move.to(), amount,
+                from == null ? 0 : from.get(currency), to == null ? 0 : to.promised(currency), move.note(), logged.isEmpty() ? externalId : null, null));
+        return null;
+    }
+
+    /** Puts everything a joined payment took or promised back; the payment never happened. */
+    private static void undo(List<Step> steps) {
+        for (int i = steps.size() - 1; i >= 0; i--) {
+            Step step = steps.get(i);
+            if (step.to() != null) synchronized (step.to()) {
+                step.to().release(step.currency(), step.amount());
+            }
+            if (step.from() != null) synchronized (step.from()) {
+                step.from().put(step.currency(), step.from().get(step.currency()) + step.amount());
+            }
+        }
+        steps.clear();
+    }
+
+    private TransactionResult settleExternal(List<Move> moves, String externalId, EconomyStore.Work work) throws Exception {
+        Currency currency = moves.get(0).currency();
+        for (Move move : moves) if (!move.currency().id().equals(currency.id())) return TransactionResult.of(Status.FAILED);
+        ExternalEconomy other = externals.get(currency.id());
+        if (closed() || other == null || !other.available()) return TransactionResult.of(Status.UNAVAILABLE);
+        List<Move> done = new ArrayList<>();
+        List<Transaction> logged = new ArrayList<>();
+        for (Move move : moves) {
+            long amount = move.upTo() && move.from() != null ? Math.min(move.amount(), other.balance(move.from())) : move.amount();
+            if (amount <= 0) continue;
+            Move real = new Move(move.from(), move.to(), currency, amount, move.kind(), move.note(), move.giveBack(), false);
+            if (move.from() != null && !take(other, move.from(), amount)) {
+                undoExternal(other, done);
+                return TransactionResult.of(Status.INSUFFICIENT_FUNDS, other.balance(move.from()));
+            }
+            if (move.to() != null && !add(other, move.to(), amount)) {
+                if (move.from() != null) undoExternal(other, List.of(Move.take(move.from(), currency, amount, move.kind(), move.note())));
+                undoExternal(other, done);
+                return TransactionResult.of(Status.FAILED);
+            }
+            done.add(real);
+            logged.add(new Transaction(Transaction.newId(), System.currentTimeMillis(), move.kind(), currency.id(), move.from(), move.to(), amount,
+                    move.from() == null ? 0 : other.balance(move.from()), move.to() == null ? 0 : other.balance(move.to()), move.note(),
+                    logged.isEmpty() ? externalId : null, null));
+        }
+        try {
+            write(logged, work);
+        } catch (Throwable failure) {
+            undoExternal(other, done);
+            throw failure;
+        }
+        logged.forEach(this::tell);
+        Transaction first = logged.isEmpty() ? null : logged.get(0);
+        return TransactionResult.success(first == null ? 0 : first.from() != null ? first.fromAfter() : first.toAfter(), logged);
+    }
+
+    private void undoExternal(ExternalEconomy other, List<Move> done) {
+        for (int i = done.size() - 1; i >= 0; i--) {
+            Move move = done.get(i);
+            boolean taken = move.to() == null || take(other, move.to(), move.amount());
+            if (!taken) logger.severe("Could not take back " + CurrencyFormat.format(move.currency(), move.amount()) + " from " + move.to()
+                    + " after a failed payment (" + move.note() + "). Check it by hand.");
+            if (move.from() != null && !add(other, move.from(), move.amount()))
+                logger.severe("Could not return " + CurrencyFormat.format(move.currency(), move.amount()) + " to " + move.from()
+                        + " after a failed payment (" + move.note() + "). Give it by hand.");
         }
     }
 
+    /** Another plugin's economy may throw instead of answering; that counts as a refusal. */
+    private boolean take(ExternalEconomy other, UUID id, long amount) {
+        try {
+            return other.withdraw(id, amount);
+        } catch (RuntimeException | LinkageError failure) {
+            logger.log(Level.WARNING, "The other economy plugin failed to withdraw from " + id, failure);
+            return false;
+        }
+    }
+
+    private boolean add(ExternalEconomy other, UUID id, long amount) {
+        try {
+            return other.deposit(id, amount);
+        } catch (RuntimeException | LinkageError failure) {
+            logger.log(Level.WARNING, "The other economy plugin failed to deposit to " + id, failure);
+            return false;
+        }
+    }
+
+    // ---- single changes -------------------------------------------------------------------------------------
+
+    /** @param reverses the transaction this one undoes (its mark is stored with it), or null */
     private TransactionResult move(UUID from, UUID to, Currency currency, long amount, TransactionKind kind, String note,
-                                   String externalId, boolean clamp) {
+                                   String reverses, boolean clamp) {
         if (currency == null) return TransactionResult.of(Status.UNKNOWN_CURRENCY);
         if (amount <= 0) return TransactionResult.of(Status.INVALID_AMOUNT);
         if (from == null && to == null) return TransactionResult.of(Status.INVALID_AMOUNT);
         if (from != null && from.equals(to)) return TransactionResult.of(Status.SAME_ACCOUNT);
         if (from != null && !guard.allow(from, currency, -amount, kind)) return TransactionResult.of(Status.CANCELLED);
         if (to != null && !guard.allow(to, currency, amount, kind)) return TransactionResult.of(Status.CANCELLED);
-        if (currency.external()) return moveExternal(from, to, currency, amount, kind, note, externalId);
+        if (currency.external()) return moveExternal(from, to, currency, amount, kind, note, reverses);
         while (true) {
             Account source = from == null ? null : loadOrNull(from);
             Account target = to == null ? null : loadOrNull(to);
             if (from != null && source == null || to != null && target == null) return TransactionResult.of(Status.UNAVAILABLE);
-            Transaction[] logged = new Transaction[1];
-            TransactionResult result = withLocks(source, target, () -> {
-                if (source != null && source.evicted() || target != null && target.evicted()) return null;
+            TransactionResult result = locked(source == null ? List.of(target) : target == null ? List.of(source)
+                    : source.id().compareTo(target.id()) < 0 ? List.of(source, target) : List.of(target, source), () -> {
                 long fromBalance = source == null ? 0 : source.get(currency);
                 long toBalance = target == null ? 0 : target.get(currency);
                 long moved = amount;
@@ -423,44 +566,68 @@ public class EconomyService {
                     if (!clamp || fromBalance <= 0) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, fromBalance);
                     moved = fromBalance;
                 }
-                if (target != null && toBalance > currency.maxBalance() - moved) {
-                    if (!clamp || toBalance >= currency.maxBalance()) return TransactionResult.of(Status.MAX_BALANCE, toBalance);
-                    moved = currency.maxBalance() - toBalance;
+                if (target != null && !target.fits(currency, moved)) {
+                    if (!clamp || target.room(currency) <= 0) return TransactionResult.of(Status.MAX_BALANCE, toBalance);
+                    moved = target.room(currency);
                 }
                 if (source != null) source.put(currency, fromBalance - moved);
                 if (target != null) target.put(currency, toBalance + moved);
-                logged[0] = new Transaction(Transaction.newId(), System.currentTimeMillis(), kind, currency.id(), from, to, moved,
-                        source == null ? 0 : fromBalance - moved, target == null ? 0 : toBalance + moved, note, externalId, null);
-                record(logged[0]);
-                return TransactionResult.success(source != null ? fromBalance - moved : toBalance + moved, List.of(logged[0]));
+                Transaction logged = new Transaction(Transaction.newId(), System.currentTimeMillis(), kind, currency.id(), from, to, moved,
+                        source == null ? 0 : fromBalance - moved, target == null ? 0 : toBalance + moved, note, null, null);
+                mark(reverses, logged);
+                record(logged);
+                return TransactionResult.success(source != null ? fromBalance - moved : toBalance + moved, List.of(logged));
             });
             if (result == null) continue;
-            if (logged[0] != null) listener.accept(logged[0]);
+            result.transactions().forEach(this::tell);
             return result;
         }
     }
 
     private TransactionResult moveExternal(UUID from, UUID to, Currency currency, long amount, TransactionKind kind, String note,
-                                           String externalId) {
+                                           String reverses) {
         ExternalEconomy external = externals.get(currency.id());
-        if (external == null || !external.available()) return TransactionResult.of(Status.UNAVAILABLE);
-        if (from != null && !external.withdraw(from, amount)) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, external.balance(from));
-        if (to != null && !external.deposit(to, amount)) {
-            if (from != null) external.deposit(from, amount);
+        if (closed() || external == null || !external.available()) return TransactionResult.of(Status.UNAVAILABLE);
+        if (from != null && !take(external, from, amount)) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, external.balance(from));
+        if (to != null && !add(external, to, amount)) {
+            if (from != null) undoExternal(external, List.of(Move.take(from, currency, amount, kind, note)));
             return TransactionResult.of(Status.FAILED);
         }
         long fromAfter = from == null ? 0 : external.balance(from), toAfter = to == null ? 0 : external.balance(to);
         Transaction transaction = new Transaction(Transaction.newId(), System.currentTimeMillis(), kind, currency.id(), from, to,
-                amount, fromAfter, toAfter, note, externalId, null);
-        record(transaction);
-        listener.accept(transaction);
+                amount, fromAfter, toAfter, note, null, null);
+        cut.readLock().lock();
+        try {
+            mark(reverses, transaction);
+            record(transaction);
+        } finally {
+            cut.readLock().unlock();
+        }
+        tell(transaction);
         return TransactionResult.success(from != null ? fromAfter : toAfter, List.of(transaction));
     }
 
-    private void record(Transaction transaction) {
+    /** Remembers that {@code reversal} undid a transaction, in the same step as the money, so both are saved together. */
+    private void mark(String original, Transaction reversal) {
+        if (original == null) return;
+        reversals.put(original, reversal.id());
+        unsaved.computeIfPresent(original, (key, value) -> value.withReversedBy(reversal.id()));
+    }
+
+    /** Queues a log line. The caller holds the read side of {@code cut}. */
+    private Transaction record(Transaction transaction) {
         unsaved.put(transaction.id(), transaction);
-        if (transaction.externalId() != null) unsavedExternal.put(transaction.externalId(), transaction.id());
         pending.add(transaction);
+        return transaction;
+    }
+
+    /** Staff alerts must never break a payment that already happened. */
+    private void tell(Transaction transaction) {
+        try {
+            listener.accept(transaction);
+        } catch (RuntimeException failure) {
+            logger.log(Level.WARNING, "A transaction listener failed", failure);
+        }
     }
 
     private Account loadOrNull(UUID id) {
@@ -472,20 +639,46 @@ public class EconomyService {
         }
     }
 
-    /** Runs the body holding both monitors, taken in UUID order; a null body result means "retry". */
-    private static <R> R withLocks(Account x, Account y, Supplier<R> body) {
-        Account first = x == null ? y : x;
-        Account second = x == null ? null : y;
-        if (second != null && first.id().compareTo(second.id()) > 0) {
-            Account swap = first;
-            first = second;
-            second = swap;
+    /** Changes one account and tells the listener about what was logged. */
+    private TransactionResult change(UUID id, java.util.function.Function<Account, TransactionResult> body) {
+        while (true) {
+            Account account = loadOrNull(id);
+            if (account == null) return TransactionResult.of(Status.UNAVAILABLE);
+            TransactionResult result = locked(List.of(account), () -> body.apply(account));
+            if (result == null) continue;
+            result.transactions().forEach(this::tell);
+            return result;
         }
-        synchronized (first) {
-            if (second == null) return body.get();
-            synchronized (second) {
-                return body.get();
-            }
+    }
+
+    /**
+     * Runs a change while no save takes its copies and while holding every monitor; {@code sorted} is in UUID order.
+     * Null means an account was dropped from memory between the lookup and the lock: load it again, or the change
+     * would be lost.
+     */
+    private TransactionResult locked(Collection<Account> sorted, Supplier<TransactionResult> body) {
+        cut.readLock().lock();
+        try {
+            if (closed) return TransactionResult.of(Status.UNAVAILABLE);
+            return monitors(sorted.toArray(Account[]::new), 0, body);
+        } finally {
+            cut.readLock().unlock();
+        }
+    }
+
+    private static TransactionResult monitors(Account[] accounts, int next, Supplier<TransactionResult> body) {
+        if (next < accounts.length) synchronized (accounts[next]) {
+            return accounts[next].evicted() ? null : monitors(accounts, next + 1, body);
+        }
+        return body.get();
+    }
+
+    private boolean closed() {
+        cut.readLock().lock();
+        try {
+            return closed;
+        } finally {
+            cut.readLock().unlock();
         }
     }
 
@@ -499,10 +692,10 @@ public class EconomyService {
 
     /** A logged transaction, including ones not written yet. Reads storage, so call it off the server threads. */
     public Transaction transaction(String id) throws Exception {
+        String reversal = reversals.get(id);
         Transaction transaction = unsaved.get(id);
         if (transaction == null) transaction = io.call(() -> store.transaction(id));
-        if (transaction != null && transaction.reversedBy() == null && reversals.containsKey(id))
-            transaction = transaction.withReversedBy(reversals.get(id));
+        if (transaction != null && transaction.reversedBy() == null && reversal != null) transaction = transaction.withReversedBy(reversal);
         return transaction;
     }
 
@@ -513,65 +706,100 @@ public class EconomyService {
 
     /**
      * Writes changed balances, new transactions and reversal marks in one storage transaction. On failure
-     * everything stays queued for the next attempt.
+     * everything stays queued for the next attempt; returns false then.
      */
-    public void flush() {
-        synchronized (flushLock) {
-            List<EconomyStore.AccountSnapshot> snapshots = new ArrayList<>();
-            List<Account> taken = new ArrayList<>();
-            for (Account account : accounts.values()) {
-                synchronized (account) {
-                    if (!account.dirty()) continue;
-                    snapshots.add(new EconomyStore.AccountSnapshot(account.id(), account.name(), account.snapshot()));
-                    writing.add(account);
-                    account.dirty(false);
-                    taken.add(account);
-                }
+    public boolean flush() {
+        if (dirty.isEmpty() && pending.isEmpty() && reversals.isEmpty()) return true;
+        try {
+            io.call(() -> {
+                write(List.of(), null);
+                return null;
+            });
+            return true;
+        } catch (Exception failure) {
+            logger.warning("Could not save balances (will retry): " + failure.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Refuses every later change ({@code UNAVAILABLE}) and writes what is left. The plugin calls it once, as the last
+     * thing before the database closes; a payment made after that could not be saved any more.
+     */
+    public boolean close() {
+        cut.writeLock().lock();
+        try {
+            closed = true;
+        } finally {
+            cut.writeLock().unlock();
+        }
+        for (int attempt = 0; attempt < 3; attempt++) if (flush()) return true;
+        logger.severe("The last save failed: " + dirty.size() + " balances and " + pending.size() + " transactions could not be written.");
+        return false;
+    }
+
+    /**
+     * One save: everything that waits, plus {@code joined} and {@code work}. Runs on DyMarket-IO only, so saves never
+     * overlap and an older copy can never overwrite a newer one. On failure all of it except {@code joined} waits again.
+     */
+    private void write(List<Transaction> joined, EconomyStore.Work work) throws Exception {
+        List<EconomyStore.AccountSnapshot> snapshots = new ArrayList<>();
+        List<Account> taken = new ArrayList<>();
+        List<Transaction> transactions = new ArrayList<>();
+        Map<String, String> marks;
+        cut.writeLock().lock();
+        try {
+            for (Account account : dirty) synchronized (account) {
+                snapshots.add(new EconomyStore.AccountSnapshot(account.id(), account.name(), account.snapshot()));
+                account.saving(true);
+                account.dirty(false);
+                taken.add(account);
             }
-            List<Transaction> transactions = new ArrayList<>();
             for (Transaction next; (next = pending.poll()) != null; ) transactions.add(next);
-            Map<String, String> marks = new HashMap<>(reversals);
-            if (snapshots.isEmpty() && transactions.isEmpty() && marks.isEmpty()) return;
-            try {
-                io.call(() -> {
-                    store.save(snapshots, transactions, marks);
-                    return null;
-                });
-                for (Transaction transaction : transactions) {
-                    unsaved.remove(transaction.id());
-                    if (transaction.externalId() != null) unsavedExternal.remove(transaction.externalId());
-                }
+            marks = new HashMap<>(reversals);
+        } finally {
+            cut.writeLock().unlock();
+        }
+        int waiting = transactions.size();
+        transactions.addAll(joined);
+        boolean saved = false;
+        try {
+            if (!snapshots.isEmpty() || !transactions.isEmpty() || !marks.isEmpty() || work != null) store.save(snapshots, transactions, marks, work);
+            saved = true;
+        } finally {
+            if (saved) {
+                for (Transaction transaction : transactions) unsaved.remove(transaction.id());
                 marks.forEach(reversals::remove);
-            } catch (Exception failure) {
-                logger.warning("Could not save balances (will retry): " + failure.getMessage());
-                for (Account account : taken) synchronized (account) {
-                    account.dirty(true);
-                }
+            } else {
                 List<Transaction> later = new ArrayList<>();
                 for (Transaction next; (next = pending.poll()) != null; ) later.add(next);
-                pending.addAll(transactions);
+                pending.addAll(transactions.subList(0, waiting));
                 pending.addAll(later);
-            } finally {
-                taken.forEach(writing::remove);
+            }
+            for (Account account : taken) synchronized (account) {
+                if (!saved) account.dirty(true);
+                account.saving(false);
             }
         }
     }
 
     /**
-     * Drops saved, idle accounts from memory once more than {@code max} are cached, oldest first.
-     * {@code keep} protects accounts of online players.
+     * Drops saved, idle accounts from memory once more than {@code max} are cached, oldest first. Runs on
+     * DyMarket-IO. {@code keep} protects accounts of online players.
      */
     public void evictIdle(Predicate<UUID> keep, int max) {
         if (accounts.size() <= max) return;
         List<Account> candidates = new ArrayList<>(accounts.values());
-        candidates.sort(Comparator.comparingLong(Account::lastAccess));
+        Map<Account, Long> used = new HashMap<>();
+        for (Account account : candidates) used.put(account, account.lastAccess());
+        candidates.sort(Comparator.comparingLong(used::get));
         for (Account account : candidates) {
             if (accounts.size() <= max) return;
             if (keep.test(account.id())) continue;
             synchronized (account) {
                 // An account being written right now looks clean but is not on disk yet; if that write fails it
                 // becomes dirty again, so it must stay in memory until the write is over.
-                if (account.dirty() || writing.contains(account)) continue;
+                if (account.dirty() || account.saving() || account.awaiting()) continue;
                 account.evict();
                 accounts.remove(account.id(), account);
             }

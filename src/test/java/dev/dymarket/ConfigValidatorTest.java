@@ -117,4 +117,21 @@ class ConfigValidatorTest {
         config.set("auction.price-history.days", 3650);
         assertDoesNotThrow(() -> ConfigValidator.validate(config));
     }
+
+    @Test void featuresAddedIn100() {
+        rejected("pay.requests.enabled", "yes");
+        rejected("pay.requests.expire-seconds", 5);
+        rejected("pay.requests.expire-seconds", 3_601);
+        rejected("pay.requests", true);
+        rejected("notes.enabled", "on request");
+        rejected("notes.min-amount", -1);
+        rejected("notes", true);
+        rejected("economy-report.enabled", 1);
+        rejected("auction.relist.enabled", "yes");
+        rejected("auction.relist", true);
+        rejected("auction.check-containers", "yes");
+        rejected("auction.gui.preview-containers", 1);
+        assertFalse(config().getBoolean("notes.enabled", true), "off until the owner switches it on");
+        assertFalse(config().getBoolean("auction.check-containers", true));
+    }
 }

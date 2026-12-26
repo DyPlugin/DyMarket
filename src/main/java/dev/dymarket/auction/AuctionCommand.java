@@ -31,7 +31,7 @@ import java.util.OptionalLong;
  */
 public final class AuctionCommand implements CommandExecutor, TabCompleter {
     private static final int PAGE_SIZE = 10;
-    private static final List<String> SUBCOMMANDS = List.of("sell", "list", "mine", "collect", "cancel", "buy", "search", "info", "prices");
+    private static final List<String> SUBCOMMANDS = List.of("sell", "list", "mine", "collect", "cancel", "buy", "search", "info", "prices", "relist");
 
     private final DyMarket plugin;
     private final AuctionModule module;
@@ -69,6 +69,7 @@ public final class AuctionCommand implements CommandExecutor, TabCompleter {
             case "search" -> search(sender, args);
             case "info" -> info(sender, args);
             case "prices" -> prices(sender, args);
+            case "relist" -> relist(sender);
             case "help" -> plugin.messages().send(sender, "auction.usage");
             default -> Commands.problem(plugin, sender, "general.unknown-subcommand", Commands.values("{word}", args[0]), "auction.usage");
         }
@@ -147,12 +148,11 @@ public final class AuctionCommand implements CommandExecutor, TabCompleter {
         }
         AuctionService.SellRequest request = new AuctionService.SellRequest(player.getUniqueId(), player.getName(), currency.id(),
                 price.getAsLong(), count, empty ? 0 : hand.getAmount(), empty ? null : hand.getType().name(),
-                empty ? List.of() : AuctionModule.lore(hand), limit, tax, preview, () -> take(player, snapshot, count), fee);
+                empty ? List.of() : AuctionModule.lore(hand), limit, tax, preview, () -> take(player, snapshot, count), fee,
+                empty ? List.of() : module.checkedContents(hand));
         Currency used = currency;
         service().list(request, outcome -> {
-            Map<String, String> values = Commands.values("{min}", CurrencyFormat.format(used, service().minPrice(used)),
-                    "{max}", CurrencyFormat.format(used, service().maxPrice(used)), "{limit}", String.valueOf(limit),
-                    "{currency}", used.plural(), "{item}", snapshot == null ? "" : AuctionModule.name(snapshot));
+            Map<String, String> values = module.saleValues(used, limit, snapshot);
             if (outcome.result() == AuctionService.Result.INVALID_AMOUNT && snapshot != null)
                 values.put("{max}", String.valueOf(snapshot.getAmount()));
             if (outcome.result() == AuctionService.Result.OK) {
@@ -254,6 +254,35 @@ public final class AuctionCommand implements CommandExecutor, TabCompleter {
         for (Listing listing : mine) line(sender, listing);
     }
 
+    /** /ah relist: puts expired and cancelled items from the collection box back on sale at their last price. */
+    private void relist(CommandSender sender) {
+        if (!(sender instanceof Player player)) {
+            plugin.messages().send(sender, "general.player-only");
+            return;
+        }
+        if (!player.hasPermission("dymarket.ah.sell")) {
+            plugin.messages().send(sender, "general.no-permission");
+            return;
+        }
+        if (!module.relisting()) {
+            plugin.messages().send(sender, "general.feature-disabled");
+            return;
+        }
+        if (Commands.waiting(plugin, player, "ah-sell")) return;
+        service().collectBox(player.getUniqueId(), entries -> {
+            if (entries == null) {
+                Commands.reply(plugin, sender, "general.storage-error");
+                return;
+            }
+            entries.removeIf(entry -> !entry.relistable());
+            if (entries.isEmpty()) {
+                Commands.reply(plugin, sender, "auction.relist-empty");
+                return;
+            }
+            plugin.scheduler().run(player, () -> module.relist(player, entries, () -> { }));
+        });
+    }
+
     private void search(CommandSender sender, String[] args) {
         if (args.length < 2) {
             if (!(sender instanceof Player player)) {
@@ -339,6 +368,7 @@ public final class AuctionCommand implements CommandExecutor, TabCompleter {
             boolean turkish = Commands.turkish(plugin, sender);
             Map<String, String> values = service().values(listing, plugin.currencies().get(listing.currency()));
             values.put("{command}", "/" + label + " " + args[0] + " " + listing.id() + " " + CommandWords.display("confirm", turkish));
+            asked.keySet().removeIf(id -> org.bukkit.Bukkit.getPlayer(id) == null);
             asked.put(player.getUniqueId(), Map.entry(listing.id(), listing.price()));
             plugin.messages().send(sender, "auction.confirm", values);
             return;
@@ -406,7 +436,8 @@ public final class AuctionCommand implements CommandExecutor, TabCompleter {
         if (args.length == 1) {
             List<String> options = new ArrayList<>();
             for (String word : SUBCOMMANDS) {
-                if (word.equals("sell") && !sender.hasPermission("dymarket.ah.sell")) continue;
+                if ((word.equals("sell") || word.equals("relist")) && !sender.hasPermission("dymarket.ah.sell")) continue;
+                if (word.equals("relist") && !module.relisting()) continue;
                 if (word.equals("prices") && !plugin.getConfig().getBoolean("auction.price-history.enabled", true)) continue;
                 options.add(CommandWords.display(word, turkish));
             }

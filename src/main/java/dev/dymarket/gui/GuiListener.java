@@ -17,7 +17,7 @@ import org.bukkit.inventory.Inventory;
 public final class GuiListener implements Listener {
     @EventHandler(priority = EventPriority.LOWEST)
     public void onClick(InventoryClickEvent event) {
-        Inventory top = event.getView().getTopInventory();
+        Inventory top = event.getInventory();
         if (!(top.getHolder() instanceof GuiHolder holder)) return;
         event.setCancelled(true);
         if (!(event.getWhoClicked() instanceof Player player) || !player.equals(holder.viewer())) return;
@@ -28,7 +28,7 @@ public final class GuiListener implements Listener {
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onDrag(InventoryDragEvent event) {
-        if (event.getView().getTopInventory().getHolder() instanceof GuiHolder) event.setCancelled(true);
+        if (event.getInventory().getHolder() instanceof GuiHolder) event.setCancelled(true);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)

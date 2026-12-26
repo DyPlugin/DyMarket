@@ -42,7 +42,9 @@ public enum Category {
     /** The category of a material by its name; {@code block} and {@code edible} come from the server's Material. */
     public static Category of(String material, boolean block, boolean edible) {
         String name = material == null ? "" : material.toUpperCase(Locale.ROOT);
-        if (name.endsWith("SWORD") || name.endsWith("_HELMET") || name.endsWith("_CHESTPLATE") || name.endsWith("_LEGGINGS")
+        // Before the arrows: a tipped arrow carries a potion.
+        if (name.equals("TIPPED_ARROW")) return POTIONS;
+        if (name.endsWith("SWORD") || name.endsWith("_SPEAR") || name.endsWith("_NAUTILUS_ARMOR") || name.equals("WOLF_ARMOR") || name.equals("WIND_CHARGE") || name.endsWith("_HELMET") || name.endsWith("_CHESTPLATE") || name.endsWith("_LEGGINGS")
                 || name.endsWith("_BOOTS") || name.equals("BOW") || name.equals("CROSSBOW") || name.equals("TRIDENT") || name.equals("SHIELD")
                 || name.equals("MACE") || name.endsWith("ARROW") || name.equals("TURTLE_HELMET") || name.endsWith("_HORSE_ARMOR")
                 || name.equals("TOTEM_OF_UNDYING") || name.equals("ELYTRA"))
@@ -50,9 +52,9 @@ public enum Category {
         if (name.endsWith("_PICKAXE") || name.endsWith("_AXE") || name.endsWith("_SHOVEL") || name.endsWith("_HOE") || name.equals("SHEARS")
                 || name.equals("FISHING_ROD") || name.equals("FLINT_AND_STEEL") || name.equals("BRUSH") || name.equals("SPYGLASS")
                 || name.equals("COMPASS") || name.equals("RECOVERY_COMPASS") || name.equals("CLOCK") || name.endsWith("_ON_A_STICK")
-                || name.equals("LEAD") || name.equals("NAME_TAG") || name.endsWith("BUCKET"))
+                || name.equals("LEAD") || name.endsWith("_HARNESS") || name.equals("SADDLE") || name.equals("NAME_TAG") || name.endsWith("BUCKET"))
             return TOOLS;
-        if (name.contains("POTION") || name.equals("TIPPED_ARROW") || name.equals("BREWING_STAND") || name.equals("BLAZE_POWDER")
+        if (name.contains("POTION") || name.equals("BREWING_STAND") || name.equals("BLAZE_POWDER")
                 || name.equals("NETHER_WART") || name.equals("GLASS_BOTTLE") || name.equals("DRAGON_BREATH") || name.equals("FERMENTED_SPIDER_EYE"))
             return POTIONS;
         if (name.equals("ENCHANTED_BOOK") || name.equals("BOOK") || name.equals("WRITABLE_BOOK") || name.equals("WRITTEN_BOOK")

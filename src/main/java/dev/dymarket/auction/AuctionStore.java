@@ -10,7 +10,8 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.function.Supplier;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Auction listings and collection boxes in DyMarket's SQLite file (tables {@code auction_listings} and
@@ -19,18 +20,18 @@ import java.util.function.Supplier;
 public final class AuctionStore implements AuctionService.Storage {
     private static final String COLUMNS = "id, seller, seller_name, item, amount, price, currency, created, expires, status, buyer, tax";
 
-    private final Supplier<Connection> connection;
+    private static final String ENTRY = "id, owner, item, reason, ts, price, currency";
 
-    public AuctionStore(SqliteStore store) {
-        this(store::connection);
-    }
+    private final SqliteStore store;
+    private final Logger logger;
 
-    public AuctionStore(Supplier<Connection> connection) {
-        this.connection = connection;
+    public AuctionStore(SqliteStore store, Logger logger) {
+        this.store = store;
+        this.logger = logger;
     }
 
     private Connection db() throws SQLException {
-        Connection open = connection.get();
+        Connection open = store.connection();
         if (open == null) throw new SQLException("The database is closed");
         return open;
     }
@@ -57,7 +58,14 @@ public final class AuctionStore implements AuctionService.Storage {
         try (PreparedStatement statement = db().prepareStatement("SELECT " + COLUMNS + " FROM auction_listings WHERE status = ? ORDER BY created")) {
             statement.setString(1, ListingStatus.ACTIVE.name());
             try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) list.add(read(result));
+                while (result.next()) {
+                    try {
+                        list.add(read(result));
+                    } catch (RuntimeException broken) {
+                        // One damaged row must not turn the auction house off. It stays stored for a repair by hand.
+                        logger.log(Level.WARNING, "Auction listing " + result.getString(1) + " is damaged in the database; it is skipped and kept", broken);
+                    }
+                }
             }
         }
         return list;
@@ -99,8 +107,8 @@ public final class AuctionStore implements AuctionService.Storage {
         }
     }
 
-    @Override
-    public boolean transition(String id, ListingStatus from, ListingStatus to, UUID buyer) throws SQLException {
+    /** Changes the stored status only when it is still {@code from}; false when it was not. */
+    boolean transition(String id, ListingStatus from, ListingStatus to, UUID buyer) throws SQLException {
         try (PreparedStatement statement = db().prepareStatement("UPDATE auction_listings SET status = ?, buyer = ? WHERE id = ? AND status = ?")) {
             statement.setString(1, to.name());
             statement.setString(2, buyer == null ? null : buyer.toString());
@@ -111,15 +119,20 @@ public final class AuctionStore implements AuctionService.Storage {
     }
 
     @Override
-    public boolean markSold(String id, UUID buyer, String material, long time) throws SQLException {
-        try (PreparedStatement statement = db().prepareStatement(
-                "UPDATE auction_listings SET status = 'SOLD', buyer = ?, material = ?, sold = ? WHERE id = ? AND status = 'ACTIVE'")) {
-            statement.setString(1, buyer == null ? null : buyer.toString());
-            statement.setString(2, material == null || material.isEmpty() ? null : material);
-            statement.setLong(3, time);
-            statement.setString(4, id);
-            return statement.executeUpdate() == 1;
-        }
+    public long sell(String id, UUID buyer, String material, long time) throws Exception {
+        long[] entry = {-1};
+        store.transaction(() -> {
+            try (PreparedStatement statement = db().prepareStatement(
+                    "UPDATE auction_listings SET status = 'SOLD', buyer = ?, material = ?, sold = ? WHERE id = ? AND status = 'ACTIVE'")) {
+                statement.setString(1, buyer.toString());
+                statement.setString(2, material == null || material.isEmpty() ? null : material);
+                statement.setLong(3, time);
+                statement.setString(4, id);
+                if (statement.executeUpdate() != 1) return;
+            }
+            entry[0] = boxFrom(id, buyer, CollectEntry.PURCHASE, time, false);
+        });
+        return entry[0];
     }
 
     @Override
@@ -148,30 +161,32 @@ public final class AuctionStore implements AuctionService.Storage {
     }
 
     @Override
-    public boolean transitionToCollect(String id, ListingStatus to, UUID owner, String reason, long timestamp) throws SQLException {
-        Connection db = db();
-        boolean auto = db.getAutoCommit();
-        db.setAutoCommit(false);
-        try {
-            if (!transition(id, ListingStatus.ACTIVE, to, null)) {
-                db.rollback();
-                return false;
-            }
-            try (PreparedStatement statement = db.prepareStatement(
-                    "INSERT INTO collect_box(owner, item, reason, ts) SELECT ?, item, ?, ? FROM auction_listings WHERE id = ?")) {
-                statement.setString(1, owner.toString());
-                statement.setString(2, reason);
-                statement.setLong(3, timestamp);
-                statement.setString(4, id);
-                if (statement.executeUpdate() != 1) throw new SQLException("Listing " + id + " has no item");
-            }
-            db.commit();
-            return true;
-        } catch (SQLException failure) {
-            db.rollback();
-            throw failure;
-        } finally {
-            db.setAutoCommit(auto);
+    public long transitionToCollect(String id, ListingStatus to, UUID owner, String reason, long timestamp) throws Exception {
+        long[] entry = {-1};
+        store.transaction(() -> {
+            if (transition(id, ListingStatus.ACTIVE, to, null)) entry[0] = boxFrom(id, owner, reason, timestamp, true);
+        });
+        return entry[0];
+    }
+
+    /** Copies a listing's item into a collection box; {@code priced} keeps the price for /ah relist. Returns the entry id. */
+    private long boxFrom(String id, UUID owner, String reason, long timestamp, boolean priced) throws SQLException {
+        try (PreparedStatement statement = db().prepareStatement("INSERT INTO collect_box(owner, item, reason, ts, price, currency)"
+                + " SELECT ?, item, ?, ?, " + (priced ? "price, currency" : "0, NULL") + " FROM auction_listings WHERE id = ? AND item IS NOT NULL",
+                Statement.RETURN_GENERATED_KEYS)) {
+            statement.setString(1, owner.toString());
+            statement.setString(2, reason);
+            statement.setLong(3, timestamp);
+            statement.setString(4, id);
+            if (statement.executeUpdate() != 1) throw new SQLException("Listing " + id + " has no item");
+            return key(statement);
+        }
+    }
+
+    private static long key(PreparedStatement statement) throws SQLException {
+        try (ResultSet keys = statement.getGeneratedKeys()) {
+            if (!keys.next()) throw new SQLException("The database gave no id for a collection box entry");
+            return keys.getLong(1);
         }
     }
 
@@ -184,16 +199,14 @@ public final class AuctionStore implements AuctionService.Storage {
             statement.setString(3, reason);
             statement.setLong(4, timestamp);
             statement.executeUpdate();
-            try (ResultSet keys = statement.getGeneratedKeys()) {
-                return keys.next() ? keys.getLong(1) : -1;
-            }
+            return key(statement);
         }
     }
 
     @Override
     public List<CollectEntry> collectBox(UUID owner) throws SQLException {
         List<CollectEntry> list = new ArrayList<>();
-        try (PreparedStatement statement = db().prepareStatement("SELECT id, owner, item, reason, ts FROM collect_box WHERE owner = ? ORDER BY id")) {
+        try (PreparedStatement statement = db().prepareStatement("SELECT " + ENTRY + " FROM collect_box WHERE owner = ? ORDER BY id")) {
             statement.setString(1, owner.toString());
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next()) list.add(readEntry(result));
@@ -203,7 +216,8 @@ public final class AuctionStore implements AuctionService.Storage {
     }
 
     private static CollectEntry readEntry(ResultSet result) throws SQLException {
-        return new CollectEntry(result.getLong(1), UUID.fromString(result.getString(2)), result.getBytes(3), result.getString(4), result.getLong(5));
+        return new CollectEntry(result.getLong(1), UUID.fromString(result.getString(2)), result.getBytes(3), result.getString(4),
+                result.getLong(5), result.getLong(6), result.getString(7));
     }
 
     @Override
@@ -217,41 +231,30 @@ public final class AuctionStore implements AuctionService.Storage {
     }
 
     @Override
-    public CollectEntry takeCollect(long id, UUID owner) throws SQLException {
-        CollectEntry entry = null;
-        try (PreparedStatement statement = db().prepareStatement("SELECT id, owner, item, reason, ts FROM collect_box WHERE id = ? AND owner = ?")) {
+    public CollectEntry collectEntry(long id, UUID owner) throws SQLException {
+        try (PreparedStatement statement = db().prepareStatement("SELECT " + ENTRY + " FROM collect_box WHERE id = ? AND owner = ?")) {
             statement.setLong(1, id);
             statement.setString(2, owner.toString());
             try (ResultSet result = statement.executeQuery()) {
-                if (result.next()) entry = readEntry(result);
+                return result.next() ? readEntry(result) : null;
             }
-        }
-        if (entry == null) return null;
-        try (PreparedStatement statement = db().prepareStatement("DELETE FROM collect_box WHERE id = ? AND owner = ?")) {
-            statement.setLong(1, id);
-            statement.setString(2, owner.toString());
-            return statement.executeUpdate() == 1 ? entry : null;
         }
     }
 
     @Override
-    public List<CollectEntry> takeAllCollect(UUID owner) throws SQLException {
-        Connection db = db();
-        boolean auto = db.getAutoCommit();
-        db.setAutoCommit(false);
-        try {
-            List<CollectEntry> entries = collectBox(owner);
-            try (PreparedStatement statement = db.prepareStatement("DELETE FROM collect_box WHERE owner = ?")) {
-                statement.setString(1, owner.toString());
-                statement.executeUpdate();
-            }
-            db.commit();
-            return entries;
-        } catch (SQLException failure) {
-            db.rollback();
-            throw failure;
-        } finally {
-            db.setAutoCommit(auto);
+    public boolean deleteCollect(long id) throws SQLException {
+        try (PreparedStatement statement = db().prepareStatement("DELETE FROM collect_box WHERE id = ?")) {
+            statement.setLong(1, id);
+            return statement.executeUpdate() == 1;
+        }
+    }
+
+    @Override
+    public void collectReason(long id, String reason) throws SQLException {
+        try (PreparedStatement statement = db().prepareStatement("UPDATE collect_box SET reason = ? WHERE id = ?")) {
+            statement.setString(1, reason);
+            statement.setLong(2, id);
+            statement.executeUpdate();
         }
     }
 }

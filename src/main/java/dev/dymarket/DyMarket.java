@@ -61,7 +61,7 @@ public class DyMarket extends JavaPlugin {
     /** Accounts kept in memory before idle offline ones are dropped. */
     public static final int CACHE_SIZE = 10_000;
     /** Releases whose stock message texts are bundled, so texts nobody edited follow the current wording. */
-    static final List<String> LEGACY_VERSIONS = List.of("1.0.0-BETA", "1.1.0-test", "1.1.0-BETA");
+    static final List<String> LEGACY_VERSIONS = List.of("1.0.0-BETA", "1.1.0-test", "1.1.0-BETA", "1.2.0-BETA");
 
     private static DyMarket instance;
 
@@ -79,6 +79,8 @@ public class DyMarket extends JavaPlugin {
     private BaltopService baltop;
     private DyDiscordHook discord;
     private AlertService alerts;
+    private final dev.dymarket.economy.PayRequests payRequests = new dev.dymarket.economy.PayRequests();
+    private dev.dymarket.note.NoteModule notes;
     private PlayerListener playerListener;
     private VaultProvider vaultProvider;
     private ModrinthUpdateChecker updateChecker;
@@ -156,6 +158,8 @@ public class DyMarket extends JavaPlugin {
         alerts = new AlertService(this, discord);
         economy.listener(alerts::check);
         setupVault();
+        notes = new dev.dymarket.note.NoteModule(this);
+        notes.start();
 
         Commands.register(this, new BalanceCommand(this), "balance");
         Commands.register(this, new PayCommand(this), "pay");
@@ -219,11 +223,12 @@ public class DyMarket extends JavaPlugin {
             vaultProvider = null;
         }
         if (scheduler != null) scheduler.cancelAll();
-        if (economy != null) economy.flush();
-        if (io != null) {
-            io.execute(store::close);
-            io.shutdown();
-        }
+        // Work already queued on DyMarket-IO (a purchase, an item put into a collection box) is finished first. Then
+        // the economy refuses new changes, writes what is left, and the database closes last.
+        if (io != null) io.shutdown(() -> {
+            if (economy != null) economy.close();
+            if (store != null) store.close();
+        });
         getLogger().info("DyMarket disabled.");
     }
 
@@ -443,6 +448,8 @@ public class DyMarket extends JavaPlugin {
     public BaltopService baltop() { return baltop; }
     public Set<UUID> payBlocked() { return payBlocked; }
     public AlertService alerts() { return alerts; }
+    public dev.dymarket.economy.PayRequests payRequests() { return payRequests; }
+    public dev.dymarket.note.NoteModule notes() { return notes; }
     public DyDiscordHook discord() { return discord; }
 
     // ---- placeholders and metrics ---------------------------------------------------------------------------

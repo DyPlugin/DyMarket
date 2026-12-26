@@ -1,3 +1,24 @@
+# Verification record: 1.0.0
+
+Checked on 2026-12-26 before the release.
+
+- `gradle clean build` passed 216 automated tests.
+- Candidate: `DyMarket-1.0.0.jar`, 660292 bytes, SHA-256 `4FEEA9895C605063E27012C69338A33E913AA84AC67AF8F9492885D7F182E588`.
+- All five Dy plugins ran together on each server below, driven by offline protocol clients (1.20.4 through ViaVersion on newer servers).
+
+| Server | Passed | Failed | Skipped |
+|---|---:|---:|---:|
+| Paper 26.4.1 build 90 | 249 | 0 | 2 |
+| Spigot 26.4.1 | 249 | 0 | 2 |
+| Folia 26.3 build 3 | 248 | 0 | 4 |
+| Folia 1.20.4 | 244 | 0 | 8 |
+
+For DyMarket, the run covers the economy commands, payment requests, banknotes, `/ah relist`, container previews, the economy report, the auction house, estate rent and purchases, and the web store delivery. Skipped checks need something a server did not offer, such as LuckPerms, a console command or a Discord bot token.
+
+DyMarket 1.0.0 also opened a copy of a 1.2.0-BETA data folder with 12 accounts, 31 transactions, 4 listings and 1 lease. Every row stayed the same, and the schema 2 file was kept in `backups/`.
+
+Not covered: Bedrock clients, high player counts, a real Discord connection, and every Minecraft version between 1.20.4 and 26.3.
+
 # Verification record: 1.0.0-BETA
 
 Checked on 2026-11-12 before the first release.

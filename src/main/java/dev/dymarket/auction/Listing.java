@@ -30,6 +30,7 @@ public final class Listing {
     private volatile Category category = Category.OTHER;
     /** The decoded item, cached for the GUI (an ItemStack on the server; never shared without cloning). */
     private volatile Object icon;
+    private volatile boolean unreadable;
 
     public Listing(String id, UUID seller, String sellerName, byte[] item, int amount, long price, String currency,
                    long created, long expires, int taxBasisPoints, ListingStatus status, UUID buyer) {
@@ -70,6 +71,9 @@ public final class Listing {
     public Category category() { return category; }
     public void category(Category category) { this.category = category == null ? Category.OTHER : category; }
     public Object icon() { return icon; }
+    /** True when this server version cannot read the item: nobody can buy it, and it stays stored. */
+    public boolean unreadable() { return unreadable; }
+    public void unreadable(boolean unreadable) { this.unreadable = unreadable; }
 
     /** The tax for a sale at this listing's price, rounded down. */
     public long tax() {

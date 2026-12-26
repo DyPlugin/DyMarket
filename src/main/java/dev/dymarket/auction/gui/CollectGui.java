@@ -54,7 +54,11 @@ public final class CollectGui extends AuctionWindow {
             ItemStack item = module.decode(entry.item());
             if (item == null) item = new ItemStack(Material.BARRIER);
             String reason = text("auction-gui.reason-" + entry.reason().toLowerCase(Locale.ROOT).replace('_', '-'), Map.of());
-            inventory.setItem(i, decorate(item, null, lines("auction-gui.collect-item-lore", Commands.values("{reason}", reason)), true));
+            List<String> lore = new java.util.ArrayList<>(lines("auction-gui.collect-item-lore", Commands.values("{reason}", reason)));
+            dev.dymarket.economy.Currency currency = module.plugin().currencies().get(entry.currency());
+            if (relistable(entry) && currency != null) lore.addAll(lines("auction-gui.relist-lore",
+                    Commands.values("{amount}", dev.dymarket.economy.CurrencyFormat.format(currency, entry.price()))));
+            inventory.setItem(i, decorate(item, null, lore, true));
             slots.put(i, entry);
         }
         if (entries.isEmpty()) inventory.setItem((base / 9 / 2) * 9 + 4, button(Material.PAPER, "auction-gui.collect-empty", null, Map.of()));
@@ -65,12 +69,23 @@ public final class CollectGui extends AuctionWindow {
         fillBottom(base);
     }
 
+    private boolean relistable(CollectEntry entry) {
+        return entry.relistable() && module.relisting() && viewer.hasPermission("dymarket.ah.sell");
+    }
+
     @Override
     public void click(int slot, ClickType type) {
         int current = Math.min(page, pages - 1);
         if (slot < base) {
             CollectEntry entry = slots.get(slot);
             if (entry == null || !claim()) return;
+            if (type.isShiftClick() && relistable(entry)) {
+                later(() -> {
+                    if (Commands.waiting(module.plugin(), viewer, "ah-sell")) open(module, viewer, current);
+                    else module.relist(viewer, List.of(entry), () -> reopen(current));
+                });
+                return;
+            }
             module.service().collect(viewer.getUniqueId(), entry.id(), outcome -> after(outcome, current));
             return;
         }
@@ -91,6 +106,10 @@ public final class CollectGui extends AuctionWindow {
         } else if (outcome.result() != AuctionService.Result.NOT_FOUND) {
             module.failure(viewer, outcome, Map.of());
         }
+        reopen(reopenPage);
+    }
+
+    private void reopen(int reopenPage) {
         if (!viewer.isOnline()) return;
         module.plugin().scheduler().run(viewer, () -> {
             if (viewer.getOpenInventory().getTopInventory().getHolder() == this) open(module, viewer, reopenPage);

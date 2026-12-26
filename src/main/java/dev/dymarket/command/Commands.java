@@ -173,6 +173,7 @@ public final class Commands {
             case ALREADY_APPLIED -> "admin.already-applied";
             case NOT_FOUND -> "admin.rollback-not-found";
             case ALREADY_REVERSED -> "admin.rollback-already";
+            case NOT_REVERSIBLE -> "admin.rollback-note";
             default -> "general.storage-error";
         };
         values.putIfAbsent("{amount}", "");
@@ -233,5 +234,15 @@ public final class Commands {
     /** The currency named by the text, or null. */
     public static Currency currency(DyMarket plugin, String text) {
         return plugin.currencies().get(text);
+    }
+
+    /** Writes the player's own file now; runs on the player's thread. A failure is logged and changes nothing else. */
+    public static void savePlayer(DyMarket plugin, Player player) {
+        if (player == null) return;
+        try {
+            player.saveData();
+        } catch (RuntimeException failure) {
+            plugin.getLogger().warning("Could not save the inventory of " + player.getName() + " right away: " + failure);
+        }
     }
 }

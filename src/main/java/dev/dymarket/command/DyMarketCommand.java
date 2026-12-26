@@ -11,6 +11,7 @@ import dev.dymarket.importer.EssentialsImporter;
 import dev.dymarket.importer.ImportEntry;
 import dev.dymarket.importer.VaultImporter;
 import dev.dymarket.lang.Language;
+import dev.dymarket.storage.SqliteStore;
 import dev.dymarket.util.CommandWords;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
@@ -45,15 +46,15 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
 
     /** Rows shown to players on a help page; the console sees all rows at once. */
     static final int HELP_PAGE_SIZE = 8;
-    static final List<String> PLAYER_HELP = List.of("balance", "balance-others", "pay", "pay-toggle", "baltop", "history", "credits",
-            "credits-send", "credits-exchange", "ah", "ah-sell", "ah-search", "ah-prices", "ah-collect", "estate", "estate-sell",
+    static final List<String> PLAYER_HELP = List.of("balance", "balance-others", "pay", "pay-request", "pay-toggle", "baltop", "history", "withdraw", "credits",
+            "credits-send", "credits-exchange", "ah", "ah-sell", "ah-search", "ah-prices", "ah-collect", "ah-relist", "estate", "estate-sell",
             "estate-rent", "estate-mine", "language", "short");
     /** Rows of the player's own transaction history per page. */
     private static final int HISTORY_PAGE = 8;
-    static final List<String> ADMIN_HELP = List.of("give", "take", "set", "reset", "log", "rollback", "merge", "import",
+    static final List<String> ADMIN_HELP = List.of("give", "take", "set", "reset", "log", "rollback", "merge", "import", "stats",
             "ah-remove", "ah-price", "ah-purge", "estate-unlist", "lang", "reload", "dyma", "eco");
     /** /economy (/eco): only the balance commands, for staff who manage money. */
-    static final List<String> ECONOMY_WORDS = List.of("give", "take", "set", "reset", "log", "rollback", "merge", "import");
+    static final List<String> ECONOMY_WORDS = List.of("give", "take", "set", "reset", "log", "rollback", "merge", "import", "stats");
     /** Admin words that still work straight after /dymarket, as in 1.0 (web stores deliver with /dymarket give). */
     private static final List<String> LEGACY_ADMIN_WORDS = List.of("give", "take", "set", "reset", "log", "rollback", "merge", "import",
             "ah", "auction", "estate", "reload");
@@ -79,6 +80,7 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
                 if (args.length >= 2 && Commands.page(args[1], -1) < 0 && sender.hasPermission("dymarket.admin.economy")) log(sender, args);
                 else history(sender, "/" + label + " " + args[0], args.length >= 2 ? args[1] : null);
             }
+            case "withdraw" -> withdraw(sender, args);
             case "admin" -> admin(sender, "/" + label + " " + args[0], Arrays.copyOfRange(args, 1, args.length));
             default -> {
                 if (!LEGACY_ADMIN_WORDS.contains(sub) || !adminAction(sender, sub, args))
@@ -140,6 +142,7 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
             case "rollback" -> { if (economyAdmin(sender)) rollback(sender, args); }
             case "merge" -> { if (economyAdmin(sender)) merge(sender, args); }
             case "import" -> { if (economyAdmin(sender)) importBalances(sender, args); }
+            case "stats" -> { if (economyAdmin(sender)) stats(sender, args); }
             case "ah", "auction" -> module(sender, "auction", "dymarket.admin.ah", args);
             case "estate" -> module(sender, "estate", "dymarket.admin.estate", args);
             default -> { return false; }
@@ -165,6 +168,7 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
         if (admin) {
             for (String row : ADMIN_HELP) {
                 boolean allowed = switch (row) {
+                    case "stats" -> plugin.getConfig().getBoolean("economy-report.enabled", true) && sender.hasPermission("dymarket.admin.economy");
                     case "lang", "reload" -> sender.hasPermission("dymarket.admin");
                     case "dyma" -> anyAdmin(sender);
                     case "eco" -> sender.hasPermission("dymarket.admin.economy");
@@ -186,6 +190,10 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
                 case "pay" -> player && plugin.getConfig().getBoolean("pay.enabled", true) && sender.hasPermission("dymarket.pay");
                 case "pay-toggle" -> player && plugin.getConfig().getBoolean("pay.enabled", true)
                         && plugin.getConfig().getBoolean("pay.allow-toggle", true) && sender.hasPermission("dymarket.pay.toggle");
+                case "pay-request" -> player && plugin.getConfig().getBoolean("pay.enabled", true)
+                        && plugin.getConfig().getBoolean("pay.requests.enabled", true) && sender.hasPermission("dymarket.pay.request");
+                case "withdraw" -> player && plugin.notes().enabled() && sender.hasPermission("dymarket.notes");
+                case "ah-relist" -> player && auction && plugin.auction().relisting() && sender.hasPermission("dymarket.ah.sell");
                 case "history" -> player && plugin.getConfig().getBoolean("history.enabled", true) && sender.hasPermission("dymarket.history");
                 case "ah-prices" -> player && auction && plugin.getConfig().getBoolean("auction.price-history.enabled", true)
                         && sender.hasPermission("dymarket.ah");
@@ -279,6 +287,112 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
             return;
         }
         plugin.messages().send(sender, "general.server-language-changed", Map.of("{language}", plugin.messages().get(sender, "value.language-" + code)));
+    }
+
+    // ---- banknotes and the economy report -------------------------------------------------------------------
+
+    /** /dymarket withdraw &lt;amount&gt; [currency]: turns money into a banknote item. */
+    private void withdraw(CommandSender sender, String[] args) {
+        if (!(sender instanceof Player player)) {
+            plugin.messages().send(sender, "general.player-only");
+            return;
+        }
+        if (!plugin.notes().enabled()) {
+            plugin.messages().send(sender, "general.feature-disabled");
+            return;
+        }
+        if (!sender.hasPermission("dymarket.notes")) {
+            plugin.messages().send(sender, "general.no-permission");
+            return;
+        }
+        if (args.length < 2) {
+            plugin.messages().send(sender, "notes.usage");
+            return;
+        }
+        Currency currency = args.length >= 3 ? plugin.currencies().get(args[2]) : plugin.currencies().primary();
+        if (currency == null) {
+            Commands.problem(plugin, sender, "general.unknown-currency", Commands.values("{currency}", args.length >= 3 ? args[2] : "?",
+                    "{currencies}", String.join(", ", plugin.currencies().ids())), "notes.usage");
+            return;
+        }
+        OptionalLong amount = CurrencyFormat.parse(currency, args[1]);
+        if (amount.isEmpty() || amount.getAsLong() <= 0) {
+            Commands.problem(plugin, sender, "general.invalid-amount", Map.of("{amount}", args[1]), "notes.usage");
+            return;
+        }
+        if (!currency.transferable()) {
+            plugin.messages().send(sender, "economy.not-transferable", Map.of("{currency}", currency.plural()));
+            return;
+        }
+        long minimum = currency.toMinor(plugin.getConfig().getDouble("notes.min-amount", 1));
+        if (amount.getAsLong() < minimum) {
+            plugin.messages().send(sender, "notes.below-min", Map.of("{min}", CurrencyFormat.format(currency, minimum)));
+            return;
+        }
+        if (Commands.waiting(plugin, player, "pay")) return;
+        if (!sender.hasPermission("dymarket.bypass.ratelimit")
+                && !plugin.rateLimiter().tryAcquire(player.getUniqueId(), "pay", plugin.getConfig().getInt("security.rate-limit.pay-per-minute", 10))) {
+            plugin.messages().send(sender, "general.rate-limited");
+            return;
+        }
+        Commands.used(plugin, player, "pay");
+        plugin.notes().withdraw(player, currency, amount.getAsLong());
+    }
+
+    /** /dyma stats [days] [currency]: money in circulation and what entered, left and moved. Reads only. */
+    private void stats(CommandSender sender, String[] args) {
+        if (!plugin.getConfig().getBoolean("economy-report.enabled", true)) {
+            plugin.messages().send(sender, "general.feature-disabled");
+            return;
+        }
+        int days = 7;
+        Currency currency = plugin.currencies().primary();
+        for (int i = 1; i < args.length; i++) {
+            if (args[i].matches("\\d{1,4}")) {
+                days = Math.max(1, Math.min(365, Integer.parseInt(args[i])));
+                continue;
+            }
+            currency = plugin.currencies().get(args[i]);
+            if (currency == null) {
+                Commands.problem(plugin, sender, "general.unknown-currency", Commands.values("{currency}", args[i],
+                        "{currencies}", String.join(", ", plugin.currencies().ids())), "report.usage");
+                return;
+            }
+        }
+        if (currency == null) return;
+        Currency shown = currency;
+        int span = days;
+        plugin.io().execute(() -> {
+            try {
+                plugin.economy().flush();
+                List<SqliteStore.KindTotal> totals = plugin.store().totalsSince(shown.id(), System.currentTimeMillis() - span * 86_400_000L);
+                long entered = 0, left = 0, moved = 0, count = 0;
+                for (SqliteStore.KindTotal total : totals) {
+                    entered += total.entered();
+                    left += total.left();
+                    moved += total.moved();
+                    count += total.count();
+                }
+                Map<String, String> values = Commands.values("{currency}", shown.plural(), "{days}", String.valueOf(span),
+                        "{total}", CurrencyFormat.format(shown, plugin.store().total(shown.id())),
+                        "{players}", String.valueOf(plugin.store().holders(shown.id())),
+                        "{notes}", CurrencyFormat.format(shown, plugin.notes().service().outstanding(shown.id())),
+                        "{entered}", CurrencyFormat.format(shown, entered), "{left}", CurrencyFormat.format(shown, left),
+                        "{moved}", CurrencyFormat.format(shown, moved), "{count}", String.valueOf(count));
+                List<String> lines = new ArrayList<>();
+                for (String key : List.of("report.header", "report.total", "report.notes", "report.flow", "report.moved"))
+                    lines.add(plugin.messages().get(sender, key, values));
+                totals.sort(java.util.Comparator.comparingLong((SqliteStore.KindTotal total) -> total.entered() + total.left() + total.moved()).reversed());
+                for (SqliteStore.KindTotal total : totals.subList(0, Math.min(8, totals.size())))
+                    lines.add(plugin.messages().get(sender, "report.line", Commands.values(
+                            "{kind}", plugin.messages().get(sender, "history.kind." + kindKey(total.kind())), "{count}", String.valueOf(total.count()),
+                            "{amount}", CurrencyFormat.format(shown, total.entered() + total.left() + total.moved()))));
+                Commands.replyLines(plugin, sender, lines);
+            } catch (Exception failure) {
+                plugin.getLogger().warning("Could not read the economy report: " + failure.getMessage());
+                Commands.reply(plugin, sender, "general.storage-error");
+            }
+        });
     }
 
     // ---- give, take, set ------------------------------------------------------------------------------------
@@ -608,17 +722,18 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
                 Commands.reply(plugin, sender, "admin.merge-same");
                 return;
             }
-            TransactionResult result = plugin.economy().merge(from.id(), to.id());
+            TransactionResult result;
+            try {
+                // Balances, listings, leases and the collection box change hands in one database transaction.
+                result = plugin.economy().merge(from.id(), to.id(), () -> plugin.store().mergeOwnership(from.id(), to.id(), to.name()));
+            } catch (Exception failure) {
+                plugin.getLogger().warning("Could not merge " + from.display() + " into " + to.display() + "; nothing changed: " + failure.getMessage());
+                Commands.reply(plugin, sender, "general.storage-error");
+                return;
+            }
             Map<String, String> values = Commands.values("{from}", from.display(), "{to}", to.display());
             if (!result.success()) {
                 Commands.failure(plugin, sender, result, null, values);
-                return;
-            }
-            try {
-                plugin.store().mergeOwnership(from.id(), to.id(), to.name());
-            } catch (Exception failure) {
-                plugin.getLogger().warning("Balances were merged, but moving listings and leases failed: " + failure.getMessage());
-                Commands.reply(plugin, sender, "general.storage-error");
                 return;
             }
             plugin.fireMerge(from.id(), to.id());
@@ -743,12 +858,16 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
             List<String> options = new ArrayList<>(CommandWords.choices(turkish, "help", "language"));
             if (sender instanceof Player && plugin.getConfig().getBoolean("history.enabled", true) && sender.hasPermission("dymarket.history"))
                 options.add(CommandWords.display("history", turkish));
+            if (sender instanceof Player && plugin.notes().enabled() && sender.hasPermission("dymarket.notes"))
+                options.add(CommandWords.display("withdraw", turkish));
             if (anyAdmin(sender)) options.add("admin");
             return Commands.complete(args[0], options);
         }
         String sub = CommandWords.canonical(args[0]);
         if (sub.equals("help") && args.length == 2) return pages(sender, false, args[1]);
         if (sub.equals("language") && args.length == 2) return languages(args[1], turkish);
+        if (sub.equals("withdraw")) return args.length == 2 ? Commands.amountHints(args[1])
+                : args.length == 3 ? Commands.complete(args[2], plugin.currencies().ids()) : List.of();
         if (sub.equals("admin")) return adminComplete(sender, Arrays.copyOfRange(args, 1, args.length), turkish);
         if (LEGACY_ADMIN_WORDS.contains(sub)) return adminComplete(sender, args, turkish);
         return List.of();
@@ -760,7 +879,7 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
             List<String> options = new ArrayList<>();
             options.add(CommandWords.display("help", turkish));
             if (sender.hasPermission("dymarket.admin.economy"))
-                options.addAll(CommandWords.choices(turkish, "give", "take", "set", "reset", "log", "rollback", "merge", "import"));
+                options.addAll(CommandWords.choices(turkish, "give", "take", "set", "reset", "log", "rollback", "merge", "import", "stats"));
             if (sender.hasPermission("dymarket.admin.ah") && plugin.moduleLoaded("auction")) options.add("ah");
             if (sender.hasPermission("dymarket.admin.estate") && plugin.moduleLoaded("estate")) options.add("estate");
             if (sender.hasPermission("dymarket.admin")) options.addAll(CommandWords.choices(turkish, "language", "reload"));
@@ -799,6 +918,10 @@ public final class DyMarketCommand implements CommandExecutor, TabCompleter {
             }
             case "import" -> {
                 if (args.length == 2) return Commands.complete(args[1], List.of("essentials", "vault"));
+            }
+            case "stats" -> {
+                if (args.length == 2) return Commands.complete(args[1], List.of("1", "7", "30"));
+                if (args.length == 3) return Commands.complete(args[2], plugin.currencies().ids());
             }
             default -> { }
         }

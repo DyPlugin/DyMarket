@@ -25,11 +25,14 @@ class CreditsServiceTest {
     static final Currency CREDITS = new Currency("credits", "Credit", "Credits", "C", true, 0, Locale.US, 0, 1_000_000, true, false, "internal");
 
     final Map<String, Transaction> written = new ConcurrentHashMap<>();
+    volatile boolean fail;
     final EconomyStore store = new EconomyStore() {
         @Override public StoredAccount loadAccount(UUID id) { return null; }
         @Override public boolean externalIdExists(String id) { return written.values().stream().anyMatch(t -> id.equals(t.externalId())); }
         @Override public Transaction transaction(String id) { return written.get(id); }
-        @Override public void save(List<AccountSnapshot> accounts, List<Transaction> transactions, Map<String, String> reversals) {
+        @Override public void save(List<AccountSnapshot> accounts, List<Transaction> transactions, Map<String, String> reversals, Work work) throws Exception {
+            if (fail) throw new java.sql.SQLException("disk full");
+            if (work != null) work.run();
             transactions.forEach(t -> written.put(t.id(), t));
         }
     };
@@ -81,5 +84,34 @@ class CreditsServiceTest {
         assertEquals(6, economy.balance(player, CREDITS));
         assertEquals(4, economy.balance(friend, CREDITS));
         assertEquals(Status.INSUFFICIENT_FUNDS, credits.send(player, friend, 7).status());
+    }
+
+    @Test void anOrderAndItsBonusArriveTogetherOrNotAtAll() {
+        fail = true;
+        assertEquals(Status.UNAVAILABLE, credits.topUp(player, 150, "tebex-43").delivery().status());
+        assertEquals(0, economy.balance(player, CREDITS));
+        fail = false;
+        assertTrue(credits.topUp(player, 150, "tebex-43").success(), "the web store can send it again");
+        assertEquals(165, economy.balance(player, CREDITS));
+        assertEquals(2, written.size(), "order and bonus are on disk");
+    }
+
+    @Test void aBonusThatDoesNotFitNeverBlocksThePaidOrder() {
+        economy.set(player, CREDITS, 999_895, null);
+        CreditsService.TopUp done = credits.topUp(player, 100, "tebex-44");
+        assertTrue(done.success());
+        assertEquals(Status.MAX_BALANCE, done.bonus().status());
+        assertEquals(0, done.bonusAmount());
+        assertEquals(999_995, economy.balance(player, CREDITS));
+    }
+
+    @Test void aFailedExchangeOrSendingChangesNothing() {
+        economy.deposit(player, CREDITS, 10, TransactionKind.GIVE, null);
+        economy.set(player, MONEY, 1_000_000_000, null);
+        assertEquals(Status.MAX_BALANCE, credits.exchange(player, 3).status());
+        assertEquals(10, economy.balance(player, CREDITS));
+        economy.set(friend, CREDITS, 1_000_000, null);
+        assertEquals(Status.MAX_BALANCE, credits.send(player, friend, 4).status());
+        assertEquals(10, economy.balance(player, CREDITS));
     }
 }

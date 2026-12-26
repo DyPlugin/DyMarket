@@ -24,7 +24,7 @@ class AuctionStoreTest {
     @BeforeEach void open() throws Exception {
         sqlite = new SqliteStore(new File(folder, "data.db"), Logger.getLogger("test"));
         sqlite.open();
-        store = new AuctionStore(sqlite);
+        store = new AuctionStore(sqlite, Logger.getLogger("test"));
         store.prepare();
     }
 
@@ -71,30 +71,62 @@ class AuctionStoreTest {
 
     @Test void retiringMovesTheItemToTheCollectionBoxInOneStep() throws Exception {
         store.insert(listing("aaa", 10));
-        assertTrue(store.transitionToCollect("aaa", ListingStatus.EXPIRED, seller, CollectEntry.EXPIRED, 777));
-        assertFalse(store.transitionToCollect("aaa", ListingStatus.EXPIRED, seller, CollectEntry.EXPIRED, 778), "only once");
+        assertTrue(store.transitionToCollect("aaa", ListingStatus.EXPIRED, seller, CollectEntry.EXPIRED, 777) > 0);
+        assertEquals(-1, store.transitionToCollect("aaa", ListingStatus.EXPIRED, seller, CollectEntry.EXPIRED, 778), "only once");
         assertEquals(ListingStatus.EXPIRED, store.find("aaa").status());
         List<CollectEntry> box = store.collectBox(seller);
         assertEquals(1, box.size());
         assertArrayEquals(new byte[]{2, 7, 9}, box.get(0).item());
         assertEquals(CollectEntry.EXPIRED, box.get(0).reason());
         assertEquals(777, box.get(0).timestamp());
+        assertEquals(12_345, box.get(0).price(), "the last price, for /ah relist");
+        assertEquals("money", box.get(0).currency());
+        assertTrue(box.get(0).relistable());
     }
 
-    @Test void collectionBoxTakeAndTakeAll() throws Exception {
-        long first = store.addCollect(buyer, new byte[]{1}, CollectEntry.FULL_INVENTORY, 1);
+    @Test void collectionBoxEntriesBelongToTheirOwner() throws Exception {
+        long first = store.addCollect(buyer, new byte[]{1}, CollectEntry.PURCHASE, 1);
         store.addCollect(buyer, new byte[]{2}, CollectEntry.PURCHASE, 2);
         store.addCollect(seller, new byte[]{3}, CollectEntry.CANCELLED, 3);
         assertEquals(2, store.collectCount(buyer));
-        assertNull(store.takeCollect(first, seller), "only the owner takes an entry");
-        CollectEntry taken = store.takeCollect(first, buyer);
-        assertArrayEquals(new byte[]{1}, taken.item());
-        assertNull(store.takeCollect(first, buyer), "taken once");
-        List<CollectEntry> rest = store.takeAllCollect(buyer);
-        assertEquals(1, rest.size());
-        assertEquals(CollectEntry.PURCHASE, rest.get(0).reason());
-        assertEquals(0, store.collectCount(buyer));
+        assertNull(store.collectEntry(first, seller), "only the owner takes an entry");
+        assertArrayEquals(new byte[]{1}, store.collectEntry(first, buyer).item());
+        store.collectReason(first, CollectEntry.FULL_INVENTORY);
+        assertEquals(CollectEntry.FULL_INVENTORY, store.collectEntry(first, buyer).reason());
+        assertTrue(store.deleteCollect(first));
+        assertFalse(store.deleteCollect(first), "taken once");
+        assertEquals(1, store.collectCount(buyer));
         assertEquals(1, store.collectCount(seller), "other boxes untouched");
+        assertFalse(store.collectBox(seller).get(0).relistable(), "an entry from an older version has no price");
+    }
+
+    @Test void aSaleAndItsPaymentAreOneDatabaseTransaction() throws Exception {
+        store.insert(listing("aaa", 10));
+        var account = new dev.dymarket.economy.EconomyStore.AccountSnapshot(buyer, "Buyer", java.util.Map.of("money", 5L));
+        assertThrows(IllegalStateException.class, () -> sqlite.save(List.of(account), List.of(), java.util.Map.of(), () -> {
+            assertTrue(store.sell("aaa", buyer, "DIAMOND", 5) > 0);
+            throw new IllegalStateException("crash");
+        }));
+        assertEquals(ListingStatus.ACTIVE, store.find("aaa").status(), "the sale is undone with the payment");
+        assertEquals(0, store.collectCount(buyer));
+        assertNull(sqlite.loadAccount(buyer));
+        sqlite.save(List.of(account), List.of(), java.util.Map.of(), () -> store.sell("aaa", buyer, "DIAMOND", 5));
+        assertEquals(ListingStatus.SOLD, store.find("aaa").status());
+        assertEquals(1, store.collectCount(buyer));
+        assertEquals(5L, sqlite.loadAccount(buyer).balances().get("money"));
+    }
+
+    @Test void oneDamagedRowDoesNotHideTheOthers() throws Exception {
+        store.insert(listing("aaa", 10));
+        store.insert(listing("bbb", 20));
+        try (Statement statement = sqlite.connection().createStatement()) {
+            statement.executeUpdate("UPDATE auction_listings SET seller = 'nobody' WHERE id = 'aaa'");
+        }
+        assertEquals(List.of("bbb"), store.loadActive().stream().map(Listing::id).toList());
+        try (Statement statement = sqlite.connection().createStatement(); var rows = statement.executeQuery("SELECT COUNT(*) FROM auction_listings")) {
+            assertTrue(rows.next());
+            assertEquals(2, rows.getInt(1), "the damaged row stays in the file");
+        }
     }
 
     @Test void mergeMovesListingsAndTheCollectionBox() throws Exception {
@@ -125,10 +157,10 @@ class AuctionStoreTest {
         store.insert(listing("b", 20));
         store.insert(listing("c", 30));
         store.insert(listing("d", 40));
-        assertTrue(store.markSold("a", buyer, "DIAMOND", 100));
-        assertTrue(store.markSold("b", buyer, "DIAMOND", 300));
-        assertTrue(store.markSold("c", buyer, "STONE", 200));
-        assertFalse(store.markSold("a", buyer, "DIAMOND", 400), "only an active listing can be sold");
+        assertTrue(store.sell("a", buyer, "DIAMOND", 100) > 0);
+        assertTrue(store.sell("b", buyer, "DIAMOND", 300) > 0);
+        assertTrue(store.sell("c", buyer, "STONE", 200) > 0);
+        assertEquals(-1, store.sell("a", buyer, "DIAMOND", 400), "only an active listing can be sold");
         List<AuctionService.Sale> sales = store.sales("DIAMOND", "money", 0, 10);
         assertEquals(2, sales.size());
         assertEquals(new AuctionService.Sale(12_345, 16), sales.get(0));

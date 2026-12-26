@@ -117,6 +117,7 @@ public final class AuctionGui extends AuctionWindow {
             Listing listing = shown.get(from + i);
             boolean own = listing.seller().equals(viewer.getUniqueId());
             ItemStack item = listingItem(listing, own ? "auction-gui.item-lore-own" : "auction-gui.item-lore");
+            if (previewable(listing)) item = decorate(item, null, lines("auction-gui.preview-lore", Map.of()), true);
             if (staff) item = decorate(item, null, adminLore, true);
             inventory.setItem(i, item);
             slots.put(i, listing);
@@ -157,6 +158,10 @@ public final class AuctionGui extends AuctionWindow {
                 else later(() -> askPrice(listing, current));
                 return;
             }
+            if (type == ClickType.RIGHT && previewable(listing)) {
+                if (claim()) later(() -> new PreviewGui(module, viewer, listing, () -> open(module, viewer, current, sort, search, category)).show());
+                return;
+            }
             if (listing.seller().equals(viewer.getUniqueId()) || !claim()) return;
             long seen = prices.getOrDefault(slot, listing.price());
             if (module.service().settings().confirmPurchase())
@@ -186,6 +191,13 @@ public final class AuctionGui extends AuctionWindow {
             case 8 -> { if (current + 1 < pages && claim()) later(() -> open(module, viewer, current + 1, sort, search, category)); }
             default -> { }
         }
+    }
+
+    /** A shulker box or bundle with something in it, when previews are on. */
+    private boolean previewable(Listing listing) {
+        if (!module.previews() || !(listing.material().endsWith("SHULKER_BOX") || listing.material().endsWith("BUNDLE"))) return false;
+        ItemStack icon = module.icon(listing);
+        return icon != null && !AuctionModule.contents(icon).isEmpty();
     }
 
     /** Staff with dymarket.admin.ah can remove listings and change prices from the window. */

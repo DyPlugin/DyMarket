@@ -74,7 +74,7 @@ class ResourcesTest {
             for (String sort : dev.dymarket.auction.gui.AuctionGui.SORTS)
                 assertTrue(messages.isString("auction-gui.sort-" + sort), language.fileName() + " " + sort);
             for (String list : List.of("item-lore", "item-lore-own", "mine-item-lore", "confirm-item-lore", "collect-item-lore",
-                    "sort-lore", "mine-lore", "collect-lore", "search-lore", "confirm-lore"))
+                    "relist-lore", "preview-lore", "sort-lore", "mine-lore", "collect-lore", "search-lore", "confirm-lore"))
                 assertFalse(messages.getStringList("auction-gui." + list).isEmpty(), language.fileName() + " " + list);
         }
         YamlConfiguration turkish = resource("messages_tr.yml");
@@ -120,7 +120,7 @@ class ResourcesTest {
                 "dymarket.credits.send", "dymarket.credits.exchange", "dymarket.ah", "dymarket.ah.sell", "dymarket.estate",
                 "dymarket.estate.sell", "dymarket.estate.rent", "dymarket.admin", "dymarket.admin.economy", "dymarket.admin.ah",
                 "dymarket.admin.estate", "dymarket.admin.alerts", "dymarket.bypass.ratelimit", "dymarket.bypass.tax",
-                "dymarket.bypass.cooldown", "dymarket.player"))
+                "dymarket.bypass.cooldown", "dymarket.player", "dymarket.pay.request", "dymarket.notes"))
             assertTrue(text.contains("\n  " + permission + ":"), permission);
     }
 
@@ -164,5 +164,38 @@ class ResourcesTest {
             for (dev.dymarket.auction.Category category : dev.dymarket.auction.Category.values())
                 assertTrue(messages.isString("auction-gui.category-" + category.key()), language.fileName() + " " + category);
         }
+    }
+
+    /** Minecraft 26.4.1. Spigot may refuse to start when an alias takes the name of a vanilla command. */
+    @Test void noCommandOrAliasIsAVanillaCommand() {
+        Set<String> vanilla = Set.of(("advancement attribute ban ban-ip banlist bossbar clear clone compute damage data datapack debug defaultgamemode"
+                + " deop dialog difficulty effect enchant execute experience fetchprofile fill fillbiome forceload function gamemode gamerule give help"
+                + " item jfr kick kill list locate loot me msg op pardon pardon-ip particle perf place playsound posteffect publish random recipe reload"
+                + " return ride rotate save-all save-off save-on say schedule scoreboard seed setblock setidletimeout setworldspawn spawnpoint spectate"
+                + " spreadplayers stop stopsound stopwatch summon swing tag team teammsg teleport tell tellraw test tick time title tm tp transfer trigger"
+                + " unpublish version w waypoint weather whitelist worldborder xp").split(" "));
+        YamlConfiguration plugin = resource("plugin.yml");
+        Set<String> names = new TreeSet<>();
+        for (String command : plugin.getConfigurationSection("commands").getKeys(false)) {
+            assertTrue(names.add(command), command);
+            for (String alias : plugin.getStringList("commands." + command + ".aliases")) assertTrue(names.add(alias), alias + " is used twice");
+        }
+        names.retainAll(vanilla);
+        assertTrue(names.isEmpty(), names.toString());
+    }
+
+    @Test void theCommandInTheToggleTextIsYellowBecauseGoldIsForMoney() {
+        for (Language language : Language.values()) {
+            String text = resource(language.fileName()).getString("pay.toggled-off");
+            assertTrue(text.contains("&e{command}") && !text.contains("&6"), language.fileName() + ": " + text);
+        }
+    }
+
+    @Test void nothingCallsThisVersionABeta() throws Exception {
+        for (String name : List.of("config.yml", "plugin.yml", "messages_en.yml", "messages_tr.yml", "messages_de.yml", "messages_es.yml", "messages_ru.yml")) {
+            String text = new String(java.util.Objects.requireNonNull(getClass().getClassLoader().getResourceAsStream(name)).readAllBytes(), StandardCharsets.UTF_8);
+            assertFalse(text.toLowerCase(java.util.Locale.ROOT).contains("beta"), name);
+        }
+        assertEquals("1.0.0", resource("plugin.yml").getString("version"));
     }
 }

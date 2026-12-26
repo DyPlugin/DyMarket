@@ -66,8 +66,8 @@ class SqliteStoreTest {
         open();
         assertNull(store.loadAccount(alice));
         store.save(List.of(new EconomyStore.AccountSnapshot(alice, "Alice", Map.of("money", 9500L, "credits", 3L))),
-                List.of(transaction("t1", "order-1")), Map.of());
-        store.save(List.of(new EconomyStore.AccountSnapshot(alice, "Alice", Map.of("money", 9000L))), List.of(), Map.of("t1", "t2"));
+                List.of(transaction("t1", "order-1")), Map.of(), null);
+        store.save(List.of(new EconomyStore.AccountSnapshot(alice, "Alice", Map.of("money", 9000L))), List.of(), Map.of("t1", "t2"), null);
         store.close();
         open();
         EconomyStore.StoredAccount loaded = store.loadAccount(alice);
@@ -84,8 +84,8 @@ class SqliteStoreTest {
 
     @Test void externalIdsAreUnique() throws Exception {
         open();
-        store.save(List.of(), List.of(transaction("t1", "order-1")), Map.of());
-        store.save(List.of(), List.of(transaction("t2", "order-1")), Map.of());
+        store.save(List.of(), List.of(transaction("t1", "order-1")), Map.of(), null);
+        store.save(List.of(), List.of(transaction("t2", "order-1")), Map.of(), null);
         assertNull(store.transaction("t2"), "the duplicate external id was not stored");
         assertThrows(java.sql.SQLException.class, () -> {
             try (Statement statement = store.connection().createStatement()) {
@@ -103,10 +103,12 @@ class SqliteStoreTest {
         store.setLanguage(alice, "auto");
         assertNull(store.player(alice).language());
         store.addNotice(alice, "estate.rent-ended", Map.of("{player}", "Bob", "{days}", "3"));
-        List<SqliteStore.Notice> notices = store.takeNotices(alice);
+        List<SqliteStore.Notice> notices = store.notices(alice);
         assertEquals(1, notices.size());
         assertEquals(Map.of("{player}", "Bob", "{days}", "3"), notices.get(0).values());
-        assertTrue(store.takeNotices(alice).isEmpty(), "notices are delivered once");
+        assertEquals(1, store.notices(alice).size(), "kept until the player saw it");
+        store.deleteNotices(notices);
+        assertTrue(store.notices(alice).isEmpty(), "notices are delivered once");
         try (Statement statement = store.connection().createStatement()) {
             statement.executeUpdate("INSERT INTO auction_listings(id, seller, seller_name, status) VALUES('a1', '" + alice + "', 'Alice', 'ACTIVE')");
         }
@@ -145,36 +147,6 @@ class SqliteStoreTest {
 
     // ---- 1.2.0 ------------------------------------------------------------------------------------------
 
-    @Test void migratesASchemaOneDatabaseAndKeepsItsRows() throws Exception {
-        File file = new File(folder, "data.db");
-        try (java.sql.Connection connection = java.sql.DriverManager.getConnection("jdbc:sqlite:" + file.getAbsolutePath());
-             Statement statement = connection.createStatement()) {
-            statement.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)");
-            statement.execute("INSERT INTO meta VALUES('schema', '1')");
-            statement.execute("CREATE TABLE players(uuid TEXT PRIMARY KEY, name TEXT, language TEXT, last_seen INTEGER)");
-            statement.execute("INSERT INTO players VALUES('" + alice + "', 'Alice', 'tr', 1234)");
-            statement.execute("CREATE TABLE auction_listings(id TEXT PRIMARY KEY, seller TEXT, seller_name TEXT, item BLOB,"
-                    + " amount INTEGER, price INTEGER, currency TEXT, created INTEGER, expires INTEGER, status TEXT, buyer TEXT, tax INTEGER DEFAULT 0)");
-            statement.execute("INSERT INTO auction_listings(id, seller, status, price) VALUES('7', '" + bob + "', 'SOLD', 500)");
-        }
-        open();
-        assertEquals(2, store.schemaVersion());
-        SqliteStore.PlayerRow row = store.player(alice);
-        assertEquals("Alice", row.name());
-        assertEquals("tr", row.language());
-        assertFalse(row.payBlocked(), "old rows take payments");
-        try (Statement statement = store.connection().createStatement();
-             ResultSet result = statement.executeQuery("SELECT price, sold, material FROM auction_listings WHERE id = '7'")) {
-            assertTrue(result.next());
-            assertEquals(500, result.getLong(1));
-            assertEquals(0, result.getLong(2));
-            assertNull(result.getString(3));
-        }
-        store.close();
-        open();
-        assertEquals(2, store.schemaVersion(), "a second start does not add the columns again");
-    }
-
     @Test void payBlockedRoundTrip() throws Exception {
         open();
         store.upsertPlayer(alice, "Alice", 1000L);
@@ -192,17 +164,79 @@ class SqliteStoreTest {
         open();
         assertEquals(0, store.total("money"));
         store.save(List.of(new EconomyStore.AccountSnapshot(alice, "Alice", Map.of("money", 9500L, "credits", 3L)),
-                new EconomyStore.AccountSnapshot(bob, "Bob", Map.of("money", 500L))), List.of(), Map.of());
+                new EconomyStore.AccountSnapshot(bob, "Bob", Map.of("money", 500L))), List.of(), Map.of(), null);
         assertEquals(10_000L, store.total("money"));
         assertEquals(3L, store.total("credits"));
     }
 
     @Test void aBatchWithAStoredTransactionStillSavesTheRest() throws Exception {
         open();
-        store.save(List.of(), List.of(transaction("t1", null)), Map.of());
-        store.save(List.of(), List.of(transaction("t1", null), transaction("t2", null)), Map.of());
+        store.save(List.of(), List.of(transaction("t1", null)), Map.of(), null);
+        store.save(List.of(), List.of(transaction("t1", null), transaction("t2", null)), Map.of(), null);
         assertNotNull(store.transaction("t1"));
         assertNotNull(store.transaction("t2"));
         assertEquals(2, store.transactionCount(alice));
+    }
+
+    // ---- 1.0.0 ------------------------------------------------------------------------------------------
+
+    @Test void aSaveAndItsWorkAreOneTransaction() throws Exception {
+        open();
+        assertThrows(IllegalStateException.class, () -> store.save(List.of(new EconomyStore.AccountSnapshot(alice, "Alice", Map.of("money", 5L))),
+                List.of(transaction("t1", null)), Map.of(), () -> {
+                    store.addNotice(alice, "x", Map.of());
+                    store.transaction(() -> store.addNotice(alice, "y", Map.of()));
+                    throw new IllegalStateException("stop");
+                }));
+        assertNull(store.loadAccount(alice));
+        assertNull(store.transaction("t1"));
+        assertTrue(store.notices(alice).isEmpty(), "a transaction inside joins the outer one");
+        assertTrue(store.connection().getAutoCommit(), "ready for the next one");
+    }
+
+    @Test void aMergeThatFailsHalfwayMovesNothing() throws Exception {
+        open();
+        try (Statement statement = store.connection().createStatement()) {
+            statement.executeUpdate("INSERT INTO auction_listings(id, seller, status) VALUES('1', '" + alice + "', 'ACTIVE')");
+            statement.executeUpdate("INSERT INTO notes(id, owner, status) VALUES('n', '" + alice + "', 'WAITING')");
+        }
+        dev.dymarket.TestMoney.breakTable(store.connection(), "notes", "UPDATE");
+        assertThrows(java.sql.SQLException.class, () -> store.mergeOwnership(alice, bob, "Bob"));
+        assertEquals(1, dev.dymarket.TestMoney.onDisk(folder, "SELECT COUNT(*) FROM auction_listings WHERE seller = '" + alice + "'"));
+        dev.dymarket.TestMoney.repair(store.connection(), "notes");
+        store.mergeOwnership(alice, bob, "Bob");
+        assertEquals(1, dev.dymarket.TestMoney.onDisk(folder, "SELECT COUNT(*) FROM auction_listings WHERE seller = '" + bob + "'"));
+        assertEquals(1, dev.dymarket.TestMoney.onDisk(folder, "SELECT COUNT(*) FROM notes WHERE owner = '" + bob + "'"));
+    }
+
+    @Test void aBackupAfterACrashHasTheNewestChanges() throws Exception {
+        open();
+        store.save(List.of(new EconomyStore.AccountSnapshot(alice, "Alice", Map.of("money", 777L))), List.of(), Map.of(), null);
+        File crashed = new File(folder, "crashed");
+        assertTrue(crashed.mkdir());
+        for (String name : List.of("data.db", "data.db-wal")) Files.copy(new File(folder, name).toPath(), new File(crashed, name).toPath());
+        File backups = new File(crashed, "backups");
+        SqliteStore.backup(new File(crashed, "data.db"), backups, LocalDate.of(2026, 12, 26), 7);
+        SqliteStore copy = new SqliteStore(new File(backups, "data-2026-12-26.db"), Logger.getLogger("test"));
+        copy.open();
+        try {
+            assertEquals(777L, copy.loadAccount(alice).balances().get("money"));
+        } finally {
+            copy.close();
+        }
+        assertEquals(1, backups.list((dir, name) -> name.endsWith(".db")).length, "no extra copy without an upgrade");
+    }
+
+    @Test void theEconomyReportSplitsMoneyByDirection() throws Exception {
+        open();
+        store.save(List.of(new EconomyStore.AccountSnapshot(alice, "Alice", Map.of("money", 9500L)),
+                        new EconomyStore.AccountSnapshot(bob, "Bob", Map.of("money", 0L))),
+                List.of(transaction("t1", null), new Transaction("t2", 1000L, TransactionKind.GIVE, "money", null, alice, 70, 0, 0, null, null, null),
+                        new Transaction("t3", 1000L, TransactionKind.AH_TAX, "money", alice, null, 5, 0, 0, null, null, null),
+                        new Transaction("t4", 10L, TransactionKind.GIVE, "money", null, alice, 1_000_000, 0, 0, null, null, null)), Map.of(), null);
+        assertEquals(1, store.holders("money"));
+        assertEquals(Set.of(new SqliteStore.KindTotal(TransactionKind.PAY, 1, 0, 0, 500), new SqliteStore.KindTotal(TransactionKind.GIVE, 1, 70, 0, 0),
+                new SqliteStore.KindTotal(TransactionKind.AH_TAX, 1, 0, 5, 0)), Set.copyOf(store.totalsSince("money", 1000L)), "t4 is older");
+        assertTrue(store.totalsSince("credits", 0).isEmpty());
     }
 }

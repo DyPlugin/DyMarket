@@ -1,5 +1,6 @@
 package dev.dymarket.economy;
 
+import dev.dymarket.economy.EconomyService.Move;
 import dev.dymarket.economy.TransactionResult.Status;
 import dev.dymarket.storage.IoThread;
 import org.junit.jupiter.api.AfterEach;
@@ -17,6 +18,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -33,6 +35,10 @@ class EconomyServiceTest {
         volatile boolean fail;
         /** When set, save() signals {@code entered} and waits for {@code release} before it runs. */
         volatile CountDownLatch entered, release;
+        /** Runs after every successful save, to look at what is on "disk". */
+        volatile Runnable watcher;
+
+        long total() { return balances.values().stream().mapToLong(map -> map.getOrDefault("money", 0L)).sum(); }
 
         @Override public StoredAccount loadAccount(UUID id) {
             Map<String, Long> stored = balances.get(id);
@@ -45,15 +51,17 @@ class EconomyServiceTest {
 
         @Override public Transaction transaction(String id) { return transactions.get(id); }
 
-        @Override public void save(List<AccountSnapshot> accounts, List<Transaction> logged, Map<String, String> reversals) throws Exception {
+        @Override public void save(List<AccountSnapshot> accounts, List<Transaction> logged, Map<String, String> reversals, Work work) throws Exception {
             if (release != null) {
                 entered.countDown();
                 release.await(10, TimeUnit.SECONDS);
             }
             if (fail) throw new java.sql.SQLException("disk full");
+            if (work != null) work.run();
             for (AccountSnapshot snapshot : accounts) balances.computeIfAbsent(snapshot.id(), k -> new HashMap<>()).putAll(snapshot.balances());
             for (Transaction transaction : logged) transactions.put(transaction.id(), transaction);
             reversals.forEach((id, by) -> transactions.computeIfPresent(id, (k, t) -> t.withReversedBy(by)));
+            if (watcher != null) watcher.run();
         }
     }
 
@@ -165,10 +173,10 @@ class EconomyServiceTest {
         assertEquals(Status.NOT_FOUND, economy.rollback("missing", false).status());
     }
 
-    @Test void mergeMovesEveryCurrencyAndLeavesTheSourceEmpty() {
+    @Test void mergeMovesEveryCurrencyAndLeavesTheSourceEmpty() throws Exception {
         economy.deposit(alice, CREDITS, 70, TransactionKind.GIVE, null);
         economy.deposit(bob, CREDITS, 30, TransactionKind.GIVE, null);
-        TransactionResult merged = economy.merge(alice, bob);
+        TransactionResult merged = economy.merge(alice, bob, null);
         assertTrue(merged.success());
         assertEquals(2, merged.transactions().size());
         assertTrue(merged.transactions().stream().allMatch(t -> t.kind() == TransactionKind.MERGE));
@@ -176,7 +184,7 @@ class EconomyServiceTest {
         assertEquals(0, economy.balance(alice, CREDITS));
         assertEquals(20_000, economy.balance(bob, MONEY));
         assertEquals(100, economy.balance(bob, CREDITS));
-        assertEquals(Status.SAME_ACCOUNT, economy.merge(bob, bob).status());
+        assertEquals(Status.SAME_ACCOUNT, economy.merge(bob, bob, null).status());
     }
 
     @Test void setLogsTheDifferenceAndConvertIsAtomic() {
@@ -225,34 +233,225 @@ class EconomyServiceTest {
 
     // ---- 1.2.0 ------------------------------------------------------------------------------------------
 
-    @Test void aTwoPartChargeTakesBothPartsOrNothing() {
-        TransactionResult paid = economy.charge(alice, MONEY, 6_000, TransactionKind.AH_SALE, 1_000, TransactionKind.AH_TAX, "buy", "tax");
+    @Test void aJoinedPaymentTakesEveryLineOrNothing() throws Exception {
+        List<Move> purchase = List.of(new Move(alice, bob, MONEY, 6_000, TransactionKind.AH_SALE, "buy", false, false),
+                Move.take(alice, MONEY, 1_000, TransactionKind.AH_TAX, "tax"));
+        TransactionResult paid = economy.settle(purchase, null);
         assertTrue(paid.success());
-        assertEquals(3_000, paid.balance());
-        assertEquals(2, paid.transactions().size());
-        assertEquals(TransactionKind.AH_SALE, paid.transactions().get(0).kind());
-        assertEquals(TransactionKind.AH_TAX, paid.transactions().get(1).kind());
+        assertEquals(List.of(TransactionKind.AH_SALE, TransactionKind.AH_TAX), paid.transactions().stream().map(Transaction::kind).toList());
         assertEquals(3_000, economy.balance(alice, MONEY));
+        assertEquals(16_000, economy.balance(bob, MONEY));
+        assertEquals(3_000L, store.balances.get(alice).get("money"), "already on disk");
 
-        TransactionResult refused = economy.charge(alice, MONEY, 2_500, TransactionKind.AH_SALE, 1_000, TransactionKind.AH_TAX, "buy", "tax");
-        assertEquals(Status.INSUFFICIENT_FUNDS, refused.status(), "the share alone would fit, the whole price does not");
+        AtomicInteger ran = new AtomicInteger();
+        List<Move> tooMuch = List.of(new Move(alice, bob, MONEY, 2_500, TransactionKind.AH_SALE, "buy", false, false),
+                Move.take(alice, MONEY, 1_000, TransactionKind.AH_TAX, "tax"));
+        assertEquals(Status.INSUFFICIENT_FUNDS, economy.settle(tooMuch, ran::incrementAndGet).status(), "the share alone would fit, the whole price does not");
         assertEquals(3_000, economy.balance(alice, MONEY), "nothing taken");
-
-        TransactionResult feeOnly = economy.charge(alice, MONEY, 0, TransactionKind.AH_SALE, 500, TransactionKind.AH_FEE, "fee", "fee");
-        assertTrue(feeOnly.success());
-        assertEquals(1, feeOnly.transactions().size(), "zero parts are skipped");
-        assertEquals(Status.INVALID_AMOUNT, economy.charge(alice, MONEY, 0, TransactionKind.AH_SALE, 0, TransactionKind.AH_TAX, "", "").status());
-        assertEquals(Status.INVALID_AMOUNT, economy.charge(alice, MONEY, -1, TransactionKind.AH_SALE, 5, TransactionKind.AH_TAX, "", "").status());
+        assertEquals(16_000, economy.balance(bob, MONEY));
+        assertEquals(0, ran.get(), "a refused payment changes nothing in storage");
+        assertEquals(Status.INVALID_AMOUNT, economy.settle(List.of(Move.take(alice, MONEY, 0, TransactionKind.AH_FEE, "")), null).status());
+        assertEquals(Status.INVALID_AMOUNT, economy.settle(List.of(Move.take(alice, MONEY, -5, TransactionKind.AH_FEE, "")), null).status());
     }
 
-    @Test void transferUpToMovesWhatThereIs() {
-        TransactionResult moved = economy.transferUpTo(alice, bob, MONEY, 25_000, TransactionKind.REFUND, "refund");
+    @Test void aJoinedPaymentIsUndoneWhenItsStorageChangeFails() {
+        List<Move> purchase = List.of(new Move(alice, bob, MONEY, 6_000, TransactionKind.AH_SALE, "buy", false, false));
+        assertThrows(EconomyStore.Superseded.class, () -> economy.settle(purchase, () -> { throw new EconomyStore.Superseded("sold already"); }));
+        store.fail = true;
+        assertThrows(java.sql.SQLException.class, () -> economy.settle(purchase, () -> { }));
+        store.fail = false;
+        assertEquals(10_000, economy.balance(alice, MONEY));
+        assertEquals(10_000, economy.balance(bob, MONEY));
+        assertTrue(economy.flush());
+        assertTrue(store.transactions.isEmpty(), "a payment that did not happen is not logged");
+        assertEquals(10_000L, store.balances.get(alice).get("money"));
+    }
+
+    @Test void theReceiverGetsTheMoneyOnlyAfterItIsStored() throws Exception {
+        economy.set(bob, MONEY, 99_995_000, null);
+        economy.flush();
+        store.entered = new CountDownLatch(1);
+        store.release = new CountDownLatch(1);
+        Thread buyer = new Thread(() -> {
+            try {
+                economy.settle(List.of(new Move(alice, bob, MONEY, 4_000, TransactionKind.AH_SALE, "buy", false, false)), null);
+            } catch (Exception failure) {
+                throw new AssertionError(failure);
+            }
+        });
+        buyer.start();
+        assertTrue(store.entered.await(5, TimeUnit.SECONDS));
+        assertEquals(99_995_000, economy.balance(bob, MONEY), "bob cannot spend money that is not stored yet");
+        assertEquals(Status.MAX_BALANCE, economy.deposit(bob, MONEY, 2_000, TransactionKind.GIVE, null).status(), "its room is reserved");
+        store.release.countDown();
+        buyer.join(5_000);
+        assertEquals(99_999_000, economy.balance(bob, MONEY));
+        assertEquals(99_999_000L, store.balances.get(bob).get("money"));
+    }
+
+    @Test void aLineUpToAnAmountMovesWhatThereIs() throws Exception {
+        List<Move> refund = List.of(Move.upTo(alice, bob, MONEY, 25_000, TransactionKind.REFUND, "refund"));
+        TransactionResult moved = economy.settle(refund, null);
         assertTrue(moved.success());
         assertEquals(10_000, moved.transaction().amount(), "only the payer's balance");
         assertEquals(0, economy.balance(alice, MONEY));
         assertEquals(20_000, economy.balance(bob, MONEY));
-        assertFalse(economy.transferUpTo(alice, bob, MONEY, 100, TransactionKind.REFUND, "refund").success(), "nothing left");
+        assertTrue(economy.settle(refund, null).transactions().isEmpty(), "nothing left to move");
         assertEquals(20_000, economy.balance(bob, MONEY));
+    }
+
+    // ---- 1.0.0 ------------------------------------------------------------------------------------------
+
+    @Test void aSaveHoldsEveryPaymentCompletelyOrNotAtAll() throws Exception {
+        List<UUID> players = new ArrayList<>();
+        for (int i = 0; i < 5; i++) players.add(UUID.randomUUID());
+        for (UUID id : players) economy.set(id, MONEY, 1_000_000, null);
+        assertTrue(economy.flush());
+        List<Long> wrong = java.util.Collections.synchronizedList(new ArrayList<>());
+        store.watcher = () -> { if (store.total() != 5_000_000) wrong.add(store.total()); };
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        for (int thread = 0; thread < 4; thread++) pool.submit(() -> {
+            for (int i = 0; i < 4_000; i++) {
+                ThreadLocalRandom random = ThreadLocalRandom.current();
+                economy.transfer(players.get(random.nextInt(5)), players.get(random.nextInt(5)), MONEY, random.nextLong(1, 5_000), TransactionKind.PAY, null);
+            }
+        });
+        pool.shutdown();
+        while (!pool.awaitTermination(1, TimeUnit.MILLISECONDS)) economy.flush();
+        assertTrue(economy.flush());
+        assertTrue(wrong.isEmpty(), "a crash after any save would have lost or made money: " + wrong);
+    }
+
+    @Test void aTopUpThatCouldNotBeStoredIsNotReportedAndCanBeSentAgain() {
+        store.fail = true;
+        assertEquals(Status.UNAVAILABLE, economy.give(alice, CREDITS, 500, TransactionKind.TOPUP, null, "order-2").status());
+        assertEquals(0, economy.balance(alice, CREDITS));
+        store.fail = false;
+        assertTrue(economy.give(alice, CREDITS, 500, TransactionKind.TOPUP, null, "order-2").success());
+        assertEquals(500L, store.balances.get(alice).get("credits"), "success means it is on disk");
+        assertEquals(Status.ALREADY_APPLIED, economy.give(alice, CREDITS, 500, TransactionKind.TOPUP, null, "order-2").status());
+        assertEquals(500, economy.balance(alice, CREDITS));
+    }
+
+    @Test void aFailedMergeKeepsBothAccounts() {
+        economy.deposit(alice, CREDITS, 70, TransactionKind.GIVE, null);
+        assertThrows(IllegalStateException.class, () -> economy.merge(alice, bob, () -> { throw new IllegalStateException("listings"); }));
+        assertEquals(10_000, economy.balance(alice, MONEY));
+        assertEquals(70, economy.balance(alice, CREDITS));
+        assertEquals(10_000, economy.balance(bob, MONEY));
+        assertEquals(0, economy.balance(bob, CREDITS));
+    }
+
+    @Test void manyRollbacksOfOneTransactionDuringSavesUndoItOnce() throws Exception {
+        String pay = economy.transfer(alice, bob, MONEY, 4_000, TransactionKind.PAY, null).transaction().id();
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        AtomicInteger undone = new AtomicInteger();
+        for (int i = 0; i < 200; i++) pool.submit(() -> { if (economy.rollback(pay, false).success()) undone.incrementAndGet(); });
+        pool.shutdown();
+        while (!pool.awaitTermination(1, TimeUnit.MILLISECONDS)) economy.flush();
+        assertEquals(1, undone.get());
+        assertEquals(10_000, economy.balance(alice, MONEY));
+        assertTrue(economy.flush());
+        assertNotNull(store.transactions.get(pay).reversedBy(), "the mark is stored with the money");
+    }
+
+    @Test void aRollbackWhoseSaveFailsStaysOneRollback() {
+        String pay = economy.transfer(alice, bob, MONEY, 4_000, TransactionKind.PAY, null).transaction().id();
+        economy.flush();
+        store.fail = true;
+        assertTrue(economy.rollback(pay, false).success());
+        assertFalse(economy.flush());
+        assertEquals(Status.ALREADY_REVERSED, economy.rollback(pay, false).status());
+        store.fail = false;
+        assertTrue(economy.flush());
+        assertEquals(10_000L, store.balances.get(bob).get("money"));
+        assertNotNull(store.transactions.get(pay).reversedBy());
+    }
+
+    @Test void theLastSaveTakesEverythingAndLaterPaymentsAreRefused() {
+        economy.deposit(alice, MONEY, 1_000, TransactionKind.GIVE, null);
+        assertTrue(economy.close());
+        assertEquals(11_000L, store.balances.get(alice).get("money"));
+        assertEquals(Status.UNAVAILABLE, economy.deposit(alice, MONEY, 1_000, TransactionKind.GIVE, null).status(), "it could not be saved any more");
+        assertEquals(Status.UNAVAILABLE, economy.transfer(alice, bob, MONEY, 1_000, TransactionKind.PAY, null).status());
+        assertEquals(11_000, economy.balance(alice, MONEY));
+    }
+
+    @Test void aPaymentDuringTheSaveBeforeAShutdownIsStored() throws Exception {
+        economy.deposit(alice, MONEY, 1_000, TransactionKind.GIVE, null);
+        economy.balance(bob, MONEY);
+        store.entered = new CountDownLatch(1);
+        store.release = new CountDownLatch(1);
+        io.execute(economy::flush);
+        assertTrue(store.entered.await(5, TimeUnit.SECONDS), "a save is running");
+        assertTrue(economy.transfer(alice, bob, MONEY, 3_000, TransactionKind.PAY, null).success(), "paid while the save runs");
+        Thread stopping = new Thread(() -> io.shutdown(economy::close));
+        stopping.start();
+        store.release.countDown();
+        stopping.join(20_000);
+        assertFalse(stopping.isAlive());
+        assertEquals(8_000L, store.balances.get(alice).get("money"));
+        assertEquals(13_000L, store.balances.get(bob).get("money"));
+        assertEquals(0, economy.pendingCount());
+        assertEquals(1, store.transactions.values().stream().filter(t -> t.kind() == TransactionKind.PAY).count());
+    }
+
+    @Test void moneyGivenBackIgnoresTheMaximumAndAPluginThatCancels() throws Exception {
+        economy.set(alice, MONEY, 100_000_000, null);
+        economy.guard((player, currency, delta, kind) -> false);
+        assertTrue(economy.settle(List.of(Move.giveBack(alice, MONEY, 500, TransactionKind.REFUND, "fee")), null).success());
+        assertEquals(100_000_500, economy.balance(alice, MONEY));
+        assertEquals(Status.CANCELLED, economy.settle(List.of(Move.give(alice, MONEY, 500, TransactionKind.GIVE, "")), null).status());
+    }
+
+    @Test void aListenerThatFailsDoesNotBreakAPayment() {
+        economy.listener(transaction -> { throw new IllegalStateException("alert"); });
+        assertTrue(economy.transfer(alice, bob, MONEY, 1_000, TransactionKind.PAY, null).success());
+        assertEquals(9_000, economy.balance(alice, MONEY));
+        assertEquals(11_000, economy.balance(bob, MONEY));
+    }
+
+    /** Another economy plugin (provider: vault). */
+    private static final class OtherPlugin implements ExternalEconomy {
+        final Map<UUID, Long> money = new ConcurrentHashMap<>();
+        boolean refuseDeposits, broken;
+
+        @Override public boolean available() { return true; }
+        @Override public long balance(UUID id) { return money.getOrDefault(id, 0L); }
+
+        @Override public boolean withdraw(UUID id, long amount) {
+            if (broken) throw new IllegalStateException("other plugin");
+            if (balance(id) < amount) return false;
+            money.merge(id, -amount, Long::sum);
+            return true;
+        }
+
+        @Override public boolean deposit(UUID id, long amount) {
+            if (refuseDeposits) return false;
+            money.merge(id, amount, Long::sum);
+            return true;
+        }
+    }
+
+    @Test void aCurrencyOfAnotherPluginGetsItsMoneyBackWhenTheWriteFails() throws Exception {
+        Currency other = new Currency("coins", "Coin", "Coins", "c", true, 2, Locale.US, 0, 100_000_000, true, true, "vault");
+        economy.currencies(new CurrencyRegistry(List.of(other)));
+        OtherPlugin plugin = new OtherPlugin();
+        plugin.money.put(alice, 5_000L);
+        economy.external("coins", plugin);
+        List<Move> purchase = List.of(new Move(alice, bob, other, 3_000, TransactionKind.AH_SALE, "buy", false, false),
+                Move.take(alice, other, 500, TransactionKind.AH_TAX, "tax"));
+        store.fail = true;
+        assertThrows(java.sql.SQLException.class, () -> economy.settle(purchase, null));
+        assertEquals(Map.of(alice, 5_000L, bob, 0L), plugin.money);
+        store.fail = false;
+        plugin.refuseDeposits = false;
+        assertTrue(economy.settle(purchase, null).success());
+        assertEquals(Map.of(alice, 1_500L, bob, 3_000L), plugin.money);
+        plugin.broken = true;
+        assertEquals(Status.INSUFFICIENT_FUNDS, economy.settle(purchase, null).status(), "an exception counts as a refusal");
+        assertEquals(Status.INSUFFICIENT_FUNDS, economy.transfer(alice, bob, other, 100, TransactionKind.PAY, null).status());
+        assertEquals(Map.of(alice, 1_500L, bob, 3_000L), plugin.money);
     }
 
     @Test void anAccountBeingWrittenIsNotEvictedSoAFailedWriteLosesNothing() throws Exception {

@@ -10,6 +10,8 @@ import dev.dymarket.command.ModuleStubCommand;
 import dev.dymarket.economy.Currency;
 import dev.dymarket.economy.CurrencyFormat;
 import dev.dymarket.economy.EconomyService;
+import dev.dymarket.economy.EconomyService.Move;
+import dev.dymarket.economy.EconomyStore;
 import dev.dymarket.economy.TransactionKind;
 import dev.dymarket.economy.TransactionResult;
 import dev.dymarket.estate.gui.EstateWindow;
@@ -24,6 +26,7 @@ import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
 import org.bukkit.permissions.PermissionAttachmentInfo;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -51,7 +54,7 @@ public final class EstateModule implements EstateService.Platform {
 
     private EstateModule(DyMarket plugin, ClaimBridge claims) {
         this.plugin = plugin;
-        this.store = new EstateStore(plugin.store());
+        this.store = new EstateStore(plugin.store(), plugin.getLogger());
         this.service = new EstateService(store, new EconomyBank(plugin.economy()), this, claims, plugin::currencies,
                 System::currentTimeMillis, plugin.getLogger());
     }
@@ -380,32 +383,42 @@ public final class EstateModule implements EstateService.Platform {
         }
 
         @Override
-        public TransactionResult charge(UUID payer, Currency currency, long price, long tax, TransactionKind kind, String note) {
+        public TransactionResult charge(UUID payer, Currency currency, long price, long tax, TransactionKind kind, String note, EconomyStore.Work work)
+                throws Exception {
             // The owner's share and the tax leave the payer's account in one step, or not at all.
-            return economy.charge(payer, currency, price - tax, kind, tax, kind, note, note + " tax");
+            List<Move> moves = new ArrayList<>();
+            if (price > tax) moves.add(Move.take(payer, currency, price - tax, kind, note));
+            if (tax > 0) moves.add(Move.take(payer, currency, tax, kind, note + " tax"));
+            return economy.settle(moves, work);
         }
 
         @Override
-        public TransactionResult credit(UUID receiver, Currency currency, long amount, TransactionKind kind, String note) {
-            return economy.deposit(receiver, currency, amount, kind, note);
+        public TransactionResult credit(UUID receiver, Currency currency, long amount, TransactionKind kind, String note, EconomyStore.Work work)
+                throws Exception {
+            return economy.settle(amount > 0 ? List.of(Move.give(receiver, currency, amount, kind, note)) : List.of(), work);
         }
 
         @Override
-        public TransactionResult refund(UUID receiver, Currency currency, long amount, String note) {
-            return economy.deposit(receiver, currency, amount, TransactionKind.REFUND, note);
+        public TransactionResult refund(UUID receiver, Currency currency, long amount, String note, EconomyStore.Work work) throws Exception {
+            return economy.settle(amount > 0 ? List.of(Move.giveBack(receiver, currency, amount, TransactionKind.REFUND, note)) : List.of(), work);
         }
 
         @Override
-        public long balance(UUID player, Currency currency) {
-            return economy.balance(player, currency);
+        public TransactionResult rent(UUID tenant, UUID owner, Currency currency, long price, long tax, String note, EconomyStore.Work work)
+                throws Exception {
+            List<Move> moves = new ArrayList<>();
+            if (price > tax) moves.add(new Move(tenant, owner, currency, price - tax, TransactionKind.ESTATE_RENT, note, false, false));
+            if (tax > 0) moves.add(Move.take(tenant, currency, tax, TransactionKind.ESTATE_RENT, note + " tax"));
+            return economy.settle(moves, work);
         }
 
         @Override
-        public long refundFromOwner(UUID owner, UUID tenant, Currency currency, long amount, String note) {
-            // Pays what the owner has, decided under the account lock, so a payment at the same moment cannot
-            // turn a part refund into none.
-            TransactionResult moved = economy.transferUpTo(owner, tenant, currency, amount, TransactionKind.REFUND, note);
-            return moved.success() && moved.transaction() != null ? moved.transaction().amount() : 0;
+        public TransactionResult refundFromOwner(UUID owner, UUID tenant, Currency currency, long amount, boolean partly, String note,
+                                                 EconomyStore.Work work) throws Exception {
+            // What the owner has is decided under the account lock, so a payment at the same moment cannot turn a part
+            // refund into none.
+            return economy.settle(amount > 0 ? List.of(new Move(owner, tenant, currency, amount, TransactionKind.REFUND, note, false, partly))
+                    : List.of(), work);
         }
     }
 }

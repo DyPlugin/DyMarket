@@ -2,44 +2,71 @@ package dev.dymarket.hook;
 
 import org.bukkit.plugin.Plugin;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.logging.Logger;
 
 /**
- * Staff alerts through DyDiscord. DyDiscord's public API ({@code dev.dydiscord.api.DyDiscordAPI}) currently only
- * reads account links and has no staff-alert method, and DyMarket does not reach into its private classes. Until
- * DyDiscord adds such a method, alerts stay in game and in the console, and this hook says so once at start.
+ * Staff alerts through DyDiscord 1.6.0 and newer: {@code DyDiscordAPI.sendStaffAlert(String source, String text)}.
+ * The method is looked up through DyDiscord's class loader, so DyMarket runs without DyDiscord and with older ones;
+ * alerts then stay in game and in the console, and this hook says so once at start. Nothing DyDiscord does or throws
+ * reaches the caller, because alerts are sent right after a payment.
  */
 public final class DyDiscordHook {
+    static final String API = "dev.dydiscord.api.DyDiscordAPI";
+    static final String SOURCE = "DyMarket";
+
     private final Logger logger;
-    private volatile boolean available;
+    private volatile Method sender;
+    /** One log line per start when DyDiscord refuses or fails, so a broken bot does not fill the log. */
+    private volatile boolean reported;
 
     public DyDiscordHook(Logger logger) {
         this.logger = logger;
     }
 
-    /** Checks DyDiscord when alerts to Discord are switched on. */
+    /** Looks for the staff-alert method when alerts to Discord are switched on. */
     public void start(Plugin dyDiscord, boolean wanted) {
-        available = false;
+        sender = null;
+        reported = false;
         if (!wanted || dyDiscord == null || !dyDiscord.isEnabled()) return;
-        if (hasStaffAlertApi(dyDiscord)) {
-            available = true;
-            return;
-        }
-        logger.info("DyDiscord " + dyDiscord.getDescription().getVersion()
-                + " has no staff-alert API yet; DyMarket alerts are shown in game and in the console only.");
+        connect(dyDiscord.getClass().getClassLoader(), API, dyDiscord.getDescription().getVersion());
     }
 
-    /** True once DyDiscord's public API has a staff-alert entry point; none exists in current versions. */
-    private static boolean hasStaffAlertApi(Plugin dyDiscord) {
-        return false;
+    void connect(ClassLoader loader, String className, String version) {
+        try {
+            Method found = Class.forName(className, true, loader).getMethod("sendStaffAlert", String.class, String.class);
+            if (!Modifier.isStatic(found.getModifiers()) || found.getReturnType() != boolean.class) throw new NoSuchMethodException("sendStaffAlert");
+            sender = found;
+            logger.info("Staff alerts are also sent to Discord through DyDiscord " + version + ".");
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException missing) {
+            sender = null;
+            logger.info("DyDiscord " + version + " has no staff alerts for other plugins; that needs DyDiscord 1.6.0 or newer."
+                    + " DyMarket alerts are shown in game and in the console only.");
+        }
     }
 
     public boolean available() {
-        return available;
+        return sender != null;
     }
 
-    public void staffAlert(String text) {
-        if (!available) return;
-        // Reserved for DyDiscord's future public staff-alert method.
+    /** Sends an alert to the staff channel; true when DyDiscord accepted it. Never throws. */
+    public boolean staffAlert(String text) {
+        Method target = sender;
+        if (target == null) return false;
+        try {
+            if (Boolean.TRUE.equals(target.invoke(null, SOURCE, text))) return true;
+            report("DyDiscord did not accept a staff alert; check its staff channel setting.");
+        } catch (Throwable failure) {
+            Throwable cause = failure.getCause() == null ? failure : failure.getCause();
+            report("DyDiscord could not send a staff alert: " + cause);
+        }
+        return false;
+    }
+
+    private void report(String text) {
+        if (reported) return;
+        reported = true;
+        logger.warning(text);
     }
 }

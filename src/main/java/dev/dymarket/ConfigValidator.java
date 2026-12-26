@@ -65,6 +65,11 @@ final class ConfigValidator {
             if (text.isBlank()) invalid("auction.block-items-with-lore-containing", "empty texts would block every item with lore");
         if (config.contains("auction.gui") && !config.isConfigurationSection("auction.gui")) invalid("auction.gui", "expected a section with rows and sort");
 
+        for (String section : List.of("pay.requests", "notes", "economy-report", "auction.relist"))
+            if (config.contains(section) && !config.isConfigurationSection(section)) invalid(section, "expected a section with enabled");
+        bounded(config, "pay.requests.expire-seconds", 10, 3600);
+        number(config, "notes.min-amount", 0, true);
+
         moduleCurrencies(config, "estate", defined);
         bounded(config, "estate.max-chunks-per-listing", 1, 10000);
         percent(config, "estate.tax-percent");
@@ -89,7 +94,8 @@ final class ConfigValidator {
             if ((key.endsWith(".enabled") || key.endsWith(".check") || key.endsWith("-after") || key.endsWith(".transferable")
                     || key.endsWith(".vault") || key.endsWith(".discord") || key.endsWith("announce-topups")
                     || key.endsWith("confirm-purchase") || key.endsWith("broadcast-sales") || key.endsWith("allow-toggle")
-                    || key.endsWith("show-total") || key.endsWith("gui.categories"))
+                    || key.endsWith("show-total") || key.endsWith("gui.categories")
+                    || key.endsWith("gui.preview-containers") || key.endsWith("check-containers"))
                     && !config.isConfigurationSection(key) && !(config.get(key) instanceof Boolean))
                 invalid(key, "expected true or false");
         }

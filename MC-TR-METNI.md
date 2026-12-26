@@ -10,11 +10,11 @@ Merhaba MC-TR ailesi,
 
 **Zero bloat.** Veritabanı sunucusu yok, gömülü kütüphane yok: bütün veriler tek bir SQLite dosyasında durur, disk işlemleri ana iş parçacığını hiç yormaz. Bukkit, Spigot, Paper, Purpur ve **Folia** aynı dosyayla çalışır.
 
-**Güncel sürüm: 1.0.0-BETA**
+**Güncel sürüm: 1.0.0** (ilk kararlı sürüm)
 
 **İndirme:** [Modrinth üzerinden DyMarket](https://modrinth.com/plugin/dymarket)
 
-> **BETA ne demek?** Ekonomi veri biçimi 1.0.0'dan önce değişebilir. DyMarket her açılışta veri dosyasını otomatik yedekler (son 7 yedek tutulur) ve sonraki sürümler dosyayı kendiliğinden dönüştürür.
+DyMarket her açılışta veri dosyasını otomatik yedekler (son 7 yedek tutulur). 1.0.0-BETA, 1.1.0-BETA ve 1.2.0-BETA verileri ilk açılışta kendiliğinden dönüştürülür. 1.0.0, numarası daha küçük olsa da 1.2.0-BETA'nın yerine geçer; beta sunucularda oyun içi bildirim çıkmaz, JAR elle değiştirilir.
 
 ---
 
@@ -94,6 +94,9 @@ Bedrock oyuncuları için formlar (Floodgate) sonraki sürümlerde geliyor. O za
 |---|---|
 | **/para [oyuncu] [para birimi]** | Bakiyenizi veya başka oyuncunun bakiyesini gösterir. (**/bakiye**, **/balance**) |
 | **/ode <oyuncu> <miktar> [para birimi] [onayla]** | Oyuncuya para gönderir; büyük tutarda onay ister. (**/gonder**, **/pay**) |
+| **/ode iste <oyuncu> <miktar> [para birimi]** | Çevrim içi bir oyuncudan para ister. |
+| **/ode kabul [oyuncu]** | İsteği öder. |
+| **/ode reddet [oyuncu]** | İsteği reddeder. |
 | **/zenginler [para birimi] [sayfa]** | En zengin oyuncular. (**/paratop**, **/baltop**) |
 | **/kredi** | Kredinizi gösterir. (**/credits**) |
 | **/kredi gonder <oyuncu> <miktar>** | Oyuncuya kredi gönderir. |
@@ -107,6 +110,7 @@ Bedrock oyuncuları için formlar (Floodgate) sonraki sürümlerde geliyor. O za
 | **/pazar benim** | İlanlarınız. |
 | **/pazar iptal <numara>** | İlanınızı iptal eder. |
 | **/pazar topla** | Toplama kutusunu açar. |
+| **/pazar yenidensat** | Süresi dolan ve iptal edilen eşyaları son fiyatıyla yeniden ilana koyar. |
 | **/emlak sat <fiyat> [para birimi] [burasi]** | Arazinizi satışa koyar. (**/estate**) |
 | **/emlak kirala <fiyat> <gün> [para birimi] [burasi]** | Arazinizi kiraya verir. |
 | **/emlak kaldir [numara]** | İlanınızı kaldırır. |
@@ -118,16 +122,17 @@ Bedrock oyuncuları için formlar (Floodgate) sonraki sürümlerde geliyor. O za
 | **/emlak ayril [numara] [onayla]** | Kiranızı şimdi, iadesiz bitirir. |
 | **/emlak tahliye [numara]** | Kiracınızı ödenen süre sonunda çıkarır. |
 | **/emlak benim** | İlanlarınız ve kiralarınız. |
+| **/dymarket çek <miktar> [para birimi]** | Parayı banknota çevirir (**notes.enabled**, varsayılan kapalı). |
 | **/dymarket dil <oto/en/tr/de/es/ru>** | Dil seçimi. |
 | **/dymarket yardim** | Kullanabileceğiniz komutları gösterir. |
 
-**Yönetici komutları:** **/dymarket ver**, **al**, **ayarla** (bakiye verme, alma, ayarlama), **kayit**, **gerial <no> [zorla]**, **birlestir**, **aktar**, **ah sil <no>**, **ah temizle <oyuncu>**, **estate kaldir <no>** ve **yenile**. Kısayollar: **/dym** ve **/dyma**.
+**Yönetici komutları:** **/dymarket ver**, **al**, **ayarla** (bakiye verme, alma, ayarlama), **kayit**, **gerial <no> [zorla]**, **birlestir**, **aktar**, **istatistik [gün]** (ekonomi raporu), **ah sil <no>**, **ah temizle <oyuncu>**, **estate kaldir <no>** ve **yenile**. Kısayollar: **/dym** ve **/dyma**.
 
 ---
 
 **Yetkiler**
 
-**Oyuncu yetkileri — varsayılan olarak herkese açık:** **dymarket.balance**, **dymarket.pay**, **dymarket.baltop**, **dymarket.credits**, **dymarket.credits.send**, **dymarket.credits.exchange**, **dymarket.ah**, **dymarket.ah.sell**, **dymarket.estate**, **dymarket.estate.sell**, **dymarket.estate.rent**.
+**Oyuncu yetkileri — varsayılan olarak herkese açık:** **dymarket.balance**, **dymarket.pay**, **dymarket.pay.request**, **dymarket.notes**, **dymarket.baltop**, **dymarket.credits**, **dymarket.credits.send**, **dymarket.credits.exchange**, **dymarket.ah**, **dymarket.ah.sell**, **dymarket.estate**, **dymarket.estate.sell**, **dymarket.estate.rent**.
 
 **Yönetici yetkileri — varsayılan OP:** **dymarket.balance.others**, **dymarket.admin**, **dymarket.admin.economy**, **dymarket.admin.ah**, **dymarket.admin.estate**, **dymarket.admin.alerts** (şüpheli transfer ve güncelleme bildirimleri), ayrıca **dymarket.ah.limit.unlimited**, **dymarket.estate.limit.unlimited** ve **dymarket.bypass.ratelimit**.
 
@@ -142,7 +147,7 @@ Bedrock oyuncuları için formlar (Floodgate) sonraki sürümlerde geliyor. O za
 - **Vault:** DyMarket'in parasını diğer eklentilere sunmak veya başka bir ekonomiyi kullanmak.
 - **DyClaim 1.3.1+:** Emlak modülü.
 - **PlaceholderAPI:** `%dymarket_balance%`, `%dymarket_balance_formatted%`, `%dymarket_balance_<birim>%`, `%dymarket_balance_<birim>_formatted%`, `%dymarket_credits%`, `%dymarket_baltop_<n>_name%`, `%dymarket_baltop_<n>_amount%`, `%dymarket_baltop_<birim>_<n>_name%`, `%dymarket_baltop_<birim>_<n>_amount%`, `%dymarket_ah_listings%`, `%dymarket_ah_mine%` ve `%dymarket_estate_listings%`.
-- **DyDiscord:** Tanınır, ancak DyDiscord'un henüz yetkili uyarısı API'si yok; bu yüzden uyarılar şimdilik oyunda ve konsolda kalır.
+- **DyDiscord 1.6.0+:** Yüksek tutarlı transfer uyarıları Discord yetkili kanalına da gider. Eski sürümde uyarılar oyunda ve konsolda kalır.
 
 ---
 
@@ -150,11 +155,11 @@ Bedrock oyuncuları için formlar (Floodgate) sonraki sürümlerde geliyor. O za
 
 **Sunucu platformları:** Bukkit, Spigot, Paper, Purpur ve **Folia** — tek JAR.
 
-**Minecraft sürüm aralığı:** 1.20–26.3.
+**Minecraft sürüm aralığı:** 1.20 ile 26.4.1 arası. Folia desteği 26.3'e kadar olan sürümleri kapsar.
 
 **Java:** Derleme hedefi Java 17'dir; sunucunuzun istediği Java sürümünü kullanın.
 
-1. **DyMarket-1.0.0-BETA.jar** dosyasını **plugins** klasörüne koyun (Vault ve emlak için DyClaim 1.3.1+ ile birlikte) ve sunucuyu başlatın.
+1. **DyMarket-1.0.0.jar** dosyasını **plugins** klasörüne koyun (Vault ve emlak için DyClaim 1.3.1+ ile birlikte) ve sunucuyu başlatın.
 2. Başka bir ekonomi eklentisinden geçiyorsanız, onu kaldırmadan önce bir kez **/dymarket aktar essentials** veya **/dymarket aktar vault** çalıştırın.
 3. Web mağazanızın teslimat komutunu `dymarket give {player} {amount} credits {transaction_id}` olarak ayarlayın.
 4. **plugins/DyMarket/config.yml** içinden para birimlerini, müzayede vergisini ve kira ayarlarını düzenleyip **/dymarket yenile** çalıştırın.

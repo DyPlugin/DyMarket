@@ -10,7 +10,8 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.function.Supplier;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Estate listings and leases in DyMarket's SQLite file (tables {@code estate_listings} and {@code estate_leases}).
@@ -21,20 +22,31 @@ public final class EstateStore implements EstateService.Storage {
     private static final String LEASE_COLUMNS = "id, listing_id, owner, owner_name, tenant, tenant_name, world, chunks, price, currency, days,"
             + " started, paid_until, autorenew, evicted, tax, status";
 
-    private final Supplier<Connection> connection;
+    private final SqliteStore store;
+    private final Logger logger;
 
-    public EstateStore(SqliteStore store) {
-        this(store::connection);
-    }
-
-    public EstateStore(Supplier<Connection> connection) {
-        this.connection = connection;
+    public EstateStore(SqliteStore store, Logger logger) {
+        this.store = store;
+        this.logger = logger;
     }
 
     private Connection db() throws SQLException {
-        Connection open = connection.get();
+        Connection open = store.connection();
         if (open == null) throw new SQLException("The database is closed");
         return open;
+    }
+
+    /** Reads one row; a damaged one is skipped and kept, so it cannot turn the module off. */
+    private <T> void read(ResultSet result, Row<T> row, List<T> into) throws SQLException {
+        try {
+            into.add(row.read(result));
+        } catch (RuntimeException broken) {
+            logger.log(Level.WARNING, "Estate row " + result.getString(1) + " is damaged in the database; it is skipped and kept", broken);
+        }
+    }
+
+    private interface Row<T> {
+        T read(ResultSet result) throws SQLException;
     }
 
     /** Adds the columns the estate module needs beyond the first schema (tax rate, owner name, eviction flag). */
@@ -78,13 +90,13 @@ public final class EstateStore implements EstateService.Storage {
             statement.setString(1, EstateListing.Status.ACTIVE.name());
             statement.setString(2, EstateListing.Status.LEASED.name());
             try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) list.add(readListing(result));
+                while (result.next()) read(result, EstateStore::readListing, list);
             }
         }
         return list;
     }
 
-    /** One listing in any status, or null. */
+    @Override
     public EstateListing findListing(String id) throws SQLException {
         try (PreparedStatement statement = db().prepareStatement("SELECT " + LISTING_COLUMNS + " FROM estate_listings WHERE id = ?")) {
             statement.setString(1, id);
@@ -131,6 +143,43 @@ public final class EstateStore implements EstateService.Storage {
         }
     }
 
+    // ---- open deals -----------------------------------------------------------------------------------------
+
+    @Override
+    public void insertDeal(EstateService.Deal deal) throws SQLException {
+        try (PreparedStatement statement = db().prepareStatement(
+                "INSERT INTO estate_deals(id, type, buyer, buyer_name, price, tax, currency, ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?)")) {
+            statement.setString(1, deal.listingId());
+            statement.setString(2, deal.type().name());
+            statement.setString(3, deal.buyer().toString());
+            statement.setString(4, deal.buyerName());
+            statement.setLong(5, deal.price());
+            statement.setLong(6, deal.tax());
+            statement.setString(7, deal.currency());
+            statement.setLong(8, deal.timestamp());
+            statement.executeUpdate();
+        }
+    }
+
+    @Override
+    public boolean deleteDeal(String listingId) throws SQLException {
+        try (PreparedStatement statement = db().prepareStatement("DELETE FROM estate_deals WHERE id = ?")) {
+            statement.setString(1, listingId);
+            return statement.executeUpdate() == 1;
+        }
+    }
+
+    @Override
+    public List<EstateService.Deal> deals() throws SQLException {
+        List<EstateService.Deal> list = new ArrayList<>();
+        try (Statement statement = db().createStatement();
+             ResultSet result = statement.executeQuery("SELECT id, type, buyer, buyer_name, price, tax, currency, ts FROM estate_deals ORDER BY ts")) {
+            while (result.next()) read(result, row -> new EstateService.Deal(row.getString(1), EstateListing.Type.parse(row.getString(2)),
+                    UUID.fromString(row.getString(3)), row.getString(4), row.getLong(5), row.getLong(6), row.getString(7), row.getLong(8)), list);
+        }
+        return list;
+    }
+
     // ---- leases ---------------------------------------------------------------------------------------------
 
     @Override
@@ -140,7 +189,7 @@ public final class EstateStore implements EstateService.Storage {
             statement.setString(1, Lease.Status.ACTIVE.name());
             statement.setString(2, Lease.Status.GRACE.name());
             try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) list.add(readLease(result));
+                while (result.next()) read(result, EstateStore::readLease, list);
             }
         }
         return list;
@@ -198,6 +247,24 @@ public final class EstateStore implements EstateService.Storage {
             statement.setString(4, lease.status().name());
             statement.setString(5, lease.id());
             if (statement.executeUpdate() != 1) throw new SQLException("Lease " + lease.id() + " is not stored");
+        }
+    }
+
+    @Override
+    public boolean renewLease(String id, long paidUntil) throws SQLException {
+        try (PreparedStatement statement = db().prepareStatement("UPDATE estate_leases SET paid_until = ?, status = 'ACTIVE'"
+                + " WHERE id = ? AND status IN ('ACTIVE', 'GRACE') AND evicted = 0")) {
+            statement.setLong(1, paidUntil);
+            statement.setString(2, id);
+            return statement.executeUpdate() == 1;
+        }
+    }
+
+    @Override
+    public void endLease(String id) throws SQLException {
+        try (PreparedStatement statement = db().prepareStatement("UPDATE estate_leases SET status = 'ENDED' WHERE id = ?")) {
+            statement.setString(1, id);
+            statement.executeUpdate();
         }
     }
 }

@@ -2,12 +2,14 @@ package dev.dymarket.credits;
 
 import dev.dymarket.economy.Currency;
 import dev.dymarket.economy.EconomyService;
+import dev.dymarket.economy.EconomyService.Move;
 import dev.dymarket.economy.TransactionKind;
 import dev.dymarket.economy.TransactionResult;
 import dev.dymarket.economy.TransactionResult.Status;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.List;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -72,18 +74,22 @@ public final class CreditsService {
 
     /**
      * Delivers a web store order once per transaction id. A repeated id changes nothing and reports
-     * {@code ALREADY_APPLIED}. The bonus ({@code topup-bonus-percent}) is added as a separate {@code BONUS}
-     * transaction. Reads storage, so run it off the server threads.
+     * {@code ALREADY_APPLIED}. The bonus ({@code topup-bonus-percent}) is a separate {@code BONUS} transaction that is
+     * stored together with the delivery; when it would pass the maximum balance the order arrives without it. A
+     * success is on disk already. Waits for storage, so run it off the server threads.
      */
     public TopUp topUp(UUID player, long creditsMinor, String txid) {
         Currency credits = credits();
         if (credits == null) return new TopUp(TransactionResult.of(Status.UNKNOWN_CURRENCY), null, 0);
-        TransactionResult delivery = economy.give(player, credits, creditsMinor, TransactionKind.TOPUP, "topup " + txid, txid);
-        if (!delivery.success()) return new TopUp(delivery, null, 0);
         long bonus = BigDecimal.valueOf(creditsMinor).multiply(BigDecimal.valueOf(settings.get().bonusPercent()))
                 .divide(BigDecimal.valueOf(100), 0, RoundingMode.DOWN).longValue();
-        if (bonus <= 0) return new TopUp(delivery, null, 0);
-        TransactionResult bonusResult = economy.deposit(player, credits, bonus, TransactionKind.BONUS, "bonus " + txid);
-        return new TopUp(delivery, bonusResult, bonusResult.success() ? bonus : 0);
+        Move order = Move.give(player, credits, creditsMinor, TransactionKind.TOPUP, "topup " + txid);
+        if (bonus > 0) {
+            TransactionResult both = economy.deliver(List.of(order, Move.give(player, credits, bonus, TransactionKind.BONUS, "bonus " + txid)), txid);
+            if (both.success()) return new TopUp(both, TransactionResult.success(both.balance(), both.transactions().subList(1, 2)), bonus);
+            if (both.status() != Status.MAX_BALANCE && both.status() != Status.CANCELLED) return new TopUp(both, null, 0);
+        }
+        TransactionResult delivery = economy.deliver(List.of(order), txid);
+        return new TopUp(delivery, bonus > 0 && delivery.success() ? TransactionResult.of(Status.MAX_BALANCE) : null, 0);
     }
 }

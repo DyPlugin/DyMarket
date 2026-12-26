@@ -1,5 +1,6 @@
 package dev.dymarket.auction;
 
+import dev.dymarket.auction.AuctionService.Given;
 import dev.dymarket.auction.AuctionService.Outcome;
 import dev.dymarket.auction.AuctionService.Result;
 import dev.dymarket.economy.Currency;
@@ -40,14 +41,30 @@ class AuctionServiceTest {
         final Map<Long, CollectEntry> collect = new LinkedHashMap<>();
         long nextId = 1;
         final Map<String, Long> prices = new HashMap<>();
-        boolean failInsert, failCollect, failPrice;
+        boolean failInsert, failCollect, failPrice, failSell, failDelete;
         final Map<String, String> soldMaterial = new HashMap<>();
         final List<AuctionService.Sale> sales = new ArrayList<>();
 
-        @Override public boolean markSold(String id, UUID buyer, String material, long time) {
-            if (!transition(id, ListingStatus.ACTIVE, ListingStatus.SOLD, buyer)) return false;
+        /** One database transaction: an exception puts everything back. */
+        void transaction(dev.dymarket.economy.EconomyStore.Work work) throws Exception {
+            Map<String, ListingStatus> oldStatus = new HashMap<>(status);
+            Map<Long, CollectEntry> oldCollect = new LinkedHashMap<>(collect);
+            try {
+                work.run();
+            } catch (Exception failure) {
+                status.clear();
+                status.putAll(oldStatus);
+                collect.clear();
+                collect.putAll(oldCollect);
+                throw failure;
+            }
+        }
+
+        @Override public long sell(String id, UUID buyer, String material, long time) throws Exception {
+            if (failSell) throw new java.sql.SQLException("disk full");
+            if (!transition(id, ListingStatus.ACTIVE, ListingStatus.SOLD, buyer)) return -1;
             soldMaterial.put(id, material);
-            return true;
+            return addCollect(buyer, items.get(id), CollectEntry.PURCHASE, time);
         }
 
         @Override public List<AuctionService.Sale> sales(String material, String currency, long since, int limit) { return sales; }
@@ -60,18 +77,17 @@ class AuctionServiceTest {
             items.put(listing.id(), listing.item());
         }
 
-        @Override public boolean transition(String id, ListingStatus from, ListingStatus to, UUID buyer) {
+        private boolean transition(String id, ListingStatus from, ListingStatus to, UUID buyer) {
             if (status.get(id) != from) return false;
             status.put(id, to);
             buyers.put(id, buyer);
             return true;
         }
 
-        @Override public boolean transitionToCollect(String id, ListingStatus to, UUID owner, String reason, long timestamp) throws Exception {
+        @Override public long transitionToCollect(String id, ListingStatus to, UUID owner, String reason, long timestamp) throws Exception {
             if (failCollect) throw new java.sql.SQLException("disk full");
-            if (!transition(id, ListingStatus.ACTIVE, to, null)) return false;
-            addCollect(owner, items.get(id), reason, timestamp);
-            return true;
+            if (!transition(id, ListingStatus.ACTIVE, to, null)) return -1;
+            return addCollect(owner, items.get(id), reason, timestamp);
         }
 
         @Override public boolean updatePrice(String id, long price) throws Exception {
@@ -94,16 +110,18 @@ class AuctionServiceTest {
 
         @Override public int collectCount(UUID owner) { return collectBox(owner).size(); }
 
-        @Override public CollectEntry takeCollect(long id, UUID owner) {
+        @Override public CollectEntry collectEntry(long id, UUID owner) {
             CollectEntry entry = collect.get(id);
-            if (entry == null || !entry.owner().equals(owner)) return null;
-            return collect.remove(id);
+            return entry == null || !entry.owner().equals(owner) ? null : entry;
         }
 
-        @Override public List<CollectEntry> takeAllCollect(UUID owner) {
-            List<CollectEntry> entries = collectBox(owner);
-            entries.forEach(entry -> collect.remove(entry.id()));
-            return entries;
+        @Override public boolean deleteCollect(long id) throws Exception {
+            if (failDelete) throw new java.sql.SQLException("disk full");
+            return collect.remove(id) != null;
+        }
+
+        @Override public void collectReason(long id, String reason) {
+            collect.computeIfPresent(id, (key, old) -> new CollectEntry(id, old.owner(), old.item(), reason, old.timestamp(), old.price(), old.currency()));
         }
 
         List<String> reasons(UUID owner) {
@@ -111,30 +129,35 @@ class AuctionServiceTest {
         }
     }
 
-    /** Balances per player; {@code failCredit} makes paying the seller fail after the buyer was charged. */
+    /** Balances per player; {@code failCredit} means the seller cannot take the money. */
     static final class FakeBank implements AuctionService.Bank {
         final Map<UUID, Long> balances = new HashMap<>();
+        final FakeStore store;
         long taxSink;
         boolean failCredit;
 
+        FakeBank(FakeStore store) { this.store = store; }
+
         long balance(UUID id) { return balances.getOrDefault(id, 0L); }
 
-        @Override public TransactionResult charge(UUID buyer, Currency currency, long price, long tax, String note) {
+        @Override public TransactionResult purchase(UUID buyer, UUID seller, Currency currency, long price, long tax, String note,
+                                                    dev.dymarket.economy.EconomyStore.Work work) throws Exception {
             if (balance(buyer) < price) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, balance(buyer));
+            if (failCredit) return TransactionResult.of(Status.MAX_BALANCE, balance(seller));
+            store.transaction(work);
             balances.put(buyer, balance(buyer) - price);
+            balances.put(seller, balance(seller) + price - tax);
             taxSink += tax;
             return TransactionResult.success(balance(buyer), List.of());
         }
 
-        @Override public TransactionResult credit(UUID seller, Currency currency, long amount, String note) {
-            if (failCredit) return TransactionResult.of(Status.MAX_BALANCE, balance(seller));
-            balances.put(seller, balance(seller) + amount);
+        @Override public TransactionResult fee(UUID seller, Currency currency, long amount, String note,
+                                               dev.dymarket.economy.EconomyStore.Work work) throws Exception {
+            if (balance(seller) < amount) return TransactionResult.of(Status.INSUFFICIENT_FUNDS, balance(seller));
+            store.transaction(work);
+            balances.put(seller, balance(seller) - amount);
+            taxSink += amount;
             return TransactionResult.success(balance(seller), List.of());
-        }
-
-        @Override public TransactionResult refund(UUID buyer, Currency currency, long amount, String note) {
-            balances.put(buyer, balance(buyer) + amount);
-            return TransactionResult.success(balance(buyer), List.of());
         }
     }
 
@@ -155,14 +178,20 @@ class AuctionServiceTest {
             else offline.run();
         }
 
-        @Override public boolean give(UUID player, byte[] item) {
-            if (full.contains(player)) return false;
+        @Override public Given give(UUID player, byte[] item) {
+            if (new String(item).startsWith("NEWER")) return Given.UNREADABLE;
+            if (full.contains(player)) return Given.FULL;
             inventories.computeIfAbsent(player, id -> new ArrayList<>()).add(new String(item));
-            return true;
+            return Given.DONE;
         }
 
-        @Override public void giveOrDrop(UUID player, byte[] item) {
-            inventories.computeIfAbsent(player, id -> new ArrayList<>()).add(new String(item));
+        /** What the player's own file holds, as after a crash. */
+        final Map<UUID, List<String>> saved = new HashMap<>();
+        Runnable onSave = () -> { };
+
+        @Override public void save(UUID player) {
+            saved.put(player, List.copyOf(inventory(player)));
+            onSave.run();
         }
 
         @Override public void notify(UUID player, String key, Map<String, String> values, boolean keep) {
@@ -185,7 +214,7 @@ class AuctionServiceTest {
     }
 
     final FakeStore store = new FakeStore();
-    final FakeBank bank = new FakeBank();
+    final FakeBank bank = new FakeBank(store);
     final FakePlatform platform = new FakePlatform();
     final AtomicLong clock = new AtomicLong(1_000_000L);
     final AuctionService service = new AuctionService(store, bank, platform, new RateLimiter(clock::get),
@@ -478,7 +507,7 @@ class AuctionServiceTest {
         return new AuctionService.SellRequest(seller, "Seller", "money", price, 1, 1, material, List.of(), -1, 500, null, () -> {
             taken.incrementAndGet();
             return material.getBytes();
-        }, fee);
+        }, fee, List.of());
     }
 
     @Test void aListingFeeIsTakenFromTheSeller() {
@@ -535,5 +564,131 @@ class AuctionServiceTest {
         AtomicReference<AuctionService.PriceStats> read = new AtomicReference<>();
         service.priceStats("DIAMOND", MONEY, 30, read::set);
         assertEquals(new AuctionService.PriceStats(1, 2, 200, 200, 200), read.get());
+    }
+
+    // ---- 1.0.0 ------------------------------------------------------------------------------------------
+
+    @Test void aSaleThatCannotBeStoredChargesNothingAndKeepsTheListing() {
+        Listing listing = list("DIAMOND", 1_000);
+        store.failSell = true;
+        assertEquals(Result.STORAGE_ERROR, run(done -> service.buy(listing.id(), buyer, "Buyer", false, done)).result());
+        assertEquals(100_000, bank.balance(buyer));
+        assertEquals(0, bank.balance(seller));
+        assertTrue(store.reasons(buyer).isEmpty());
+        assertSame(listing, service.get(listing.id()), "still on sale");
+        store.failSell = false;
+        assertEquals(Result.OK, run(done -> service.buy(listing.id(), buyer, "Buyer", false, done)).result());
+        assertEquals(List.of("DIAMOND"), platform.inventory(buyer));
+        assertTrue(store.reasons(buyer).isEmpty(), "the box entry is gone once the item is in the inventory");
+    }
+
+    @Test void aHandedOverItemWhoseBoxEntryCannotBeDeletedIsNotGivenTwice() {
+        Listing listing = list("DIAMOND", 1_000);
+        store.failDelete = true;
+        assertEquals(Result.OK, run(done -> service.buy(listing.id(), buyer, "Buyer", false, done)).result());
+        assertEquals(List.of("DIAMOND"), platform.inventory(buyer));
+        assertEquals(1, store.reasons(buyer).size(), "the disk still has it");
+        assertEquals(Result.EMPTY, run(done -> service.collectAll(buyer, done)).result(), "blocked until it is deleted");
+        store.failDelete = false;
+        service.sweep();
+        assertTrue(store.reasons(buyer).isEmpty(), "deleted by the next sweep");
+        assertEquals(List.of("DIAMOND"), platform.inventory(buyer));
+    }
+
+    /** The server may stop right after the save: the player file and the database must not both have the item. */
+    @Test void theInventoryIsSavedBeforeTheDatabaseFollows() throws Exception {
+        List<Integer> active = new ArrayList<>(), boxes = new ArrayList<>();
+        platform.onSave = () -> {
+            active.add(service.activeCount());
+            boxes.add(store.reasons(buyer).size() + store.reasons(seller).size());
+        };
+        Listing listing = list("DIAMOND", 1_000);
+        assertEquals(List.of(0), active, "the hand is saved empty before the item is on sale");
+        assertEquals(Result.OK, run(done -> service.buy(listing.id(), buyer, "Buyer", false, done)).result());
+        assertEquals(List.of("DIAMOND"), platform.saved.get(buyer));
+        assertEquals(1, boxes.get(1), "the box still has it until the buyer's file has it");
+        store.addCollect(seller, "STONE".getBytes(), CollectEntry.EXPIRED, 1);
+        store.addCollect(seller, "DIRT".getBytes(), CollectEntry.EXPIRED, 1);
+        assertEquals(2, run(done -> service.collectAll(seller, done)).count());
+        assertEquals(List.of("STONE", "DIRT"), platform.saved.get(seller));
+        assertEquals(3, active.size(), "one save for the whole box");
+        platform.full.add(seller);
+        store.addCollect(seller, "SAND".getBytes(), CollectEntry.EXPIRED, 1);
+        run(done -> service.collectAll(seller, done));
+        assertEquals(3, active.size(), "nothing given, nothing to save");
+    }
+
+    @Test void anUnreadableItemStaysInTheBoxAndIsNotForSale() throws Exception {
+        Listing listing = list("NEWER_ITEM", 1_000);
+        listing.unreadable(true);
+        assertEquals(Result.UNREADABLE, run(done -> service.buy(listing.id(), buyer, "Buyer", false, done)).result());
+        assertEquals(100_000, bank.balance(buyer));
+        assertEquals(Result.OK, run(done -> service.cancel(listing.id(), seller, false, done)).result());
+        assertEquals(List.of(CollectEntry.CANCELLED), store.reasons(seller), "kept, not deleted");
+        assertTrue(platform.notices.contains(seller + " auction.unreadable-kept"));
+        store.addCollect(seller, "STONE".getBytes(), CollectEntry.EXPIRED, 1);
+        Outcome all = run(done -> service.collectAll(seller, done));
+        assertEquals(1, all.count());
+        assertEquals(1, all.remaining());
+        assertEquals(List.of("STONE"), platform.inventory(seller));
+        assertEquals(Result.UNREADABLE, run(done -> service.collectAll(seller, done)).result());
+        assertEquals(1, store.reasons(seller).size());
+    }
+
+    @Test void anItemIsNeverLostWhenTheDiskRefusesEverything() {
+        store.failInsert = store.failCollect = true;
+        assertEquals(Result.STORAGE_ERROR, run(done -> service.list(request("DIAMOND", 1_000, -1), done)).result());
+        assertEquals(List.of("DIAMOND"), platform.inventory(seller), "back in the inventory");
+
+        platform.full.add(seller);
+        assertEquals(Result.STORAGE_ERROR, run(done -> service.list(request("EMERALD", 1_000, -1), done)).result());
+        assertTrue(store.reasons(seller).isEmpty());
+        store.failCollect = false;
+        service.sweep();
+        assertEquals(List.of(CollectEntry.CANCELLED), store.reasons(seller), "stored as soon as the disk works again");
+        service.sweep();
+        assertEquals(1, store.reasons(seller).size(), "once");
+        assertEquals(List.of("DIAMOND"), platform.inventory(seller));
+    }
+
+    private AuctionService.SellRequest relisting(long price, long fee) {
+        return new AuctionService.SellRequest(seller, "Seller", "money", price, 1, 1, "DIAMOND", List.of(), -1, 500, null, () -> null, fee, List.of());
+    }
+
+    @Test void relistingMovesTheItemFromTheBoxToTheMarket() throws Exception {
+        bank.balances.put(seller, 100L);
+        long id = store.addCollect(seller, "DIAMOND".getBytes(), CollectEntry.EXPIRED, 1);
+        Outcome outcome = run(done -> service.relist(relisting(1_000, 40), store.collect.get(id), done));
+        assertEquals(Result.OK, outcome.result());
+        assertTrue(store.reasons(seller).isEmpty());
+        assertEquals(60, bank.balance(seller), "the fee applies again");
+        assertEquals(1, service.activeCount());
+        assertEquals(Result.OK, run(done -> service.buy(outcome.listing().id(), buyer, "Buyer", false, done)).result());
+        assertEquals(List.of("DIAMOND"), platform.inventory(buyer));
+    }
+
+    @Test void aFailedRelistingKeepsTheItemInTheBox() throws Exception {
+        long id = store.addCollect(seller, "DIAMOND".getBytes(), CollectEntry.EXPIRED, 1);
+        CollectEntry entry = store.collect.get(id);
+        assertEquals(Result.FEE_FAILED, run(done -> service.relist(relisting(1_000, 40), entry, done)).result());
+        store.failDelete = true;
+        assertEquals(Result.STORAGE_ERROR, run(done -> service.relist(relisting(1_000, 0), entry, done)).result());
+        store.failDelete = false;
+        assertEquals(1, store.reasons(seller).size());
+        assertEquals(0, service.activeCount());
+        assertFalse(store.status.containsValue(ListingStatus.ACTIVE), "no listing without the item leaving the box");
+        assertEquals(Result.OK, run(done -> service.collectAll(seller, done)).result());
+        assertEquals(Result.NOT_FOUND, run(done -> service.relist(relisting(1_000, 0), entry, done)).result(), "taken already");
+        assertEquals(0, service.activeCount());
+        assertEquals(List.of("DIAMOND"), platform.inventory(seller));
+    }
+
+    @Test void blacklistedItemsInsideAContainerAreRefused() {
+        service.settings(new AuctionService.Settings(3_600_000L, 5, 1, 1_000_000, 7, "money", List.of("money"), Set.of("BEDROCK"), List.of(),
+                true, false, 20));
+        AuctionService.SellRequest box = new AuctionService.SellRequest(seller, "Seller", "money", 1_000, 1, 1, "SHULKER_BOX", List.of(), -1, 500,
+                null, () -> { taken.incrementAndGet(); return new byte[] {1}; }, 0, List.of("STONE", "BEDROCK"));
+        assertEquals(Result.BLACKLISTED, run(done -> service.list(box, done)).result());
+        assertEquals(0, taken.get());
     }
 }

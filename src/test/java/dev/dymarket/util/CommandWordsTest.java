@@ -70,4 +70,17 @@ class CommandWordsTest {
         assertEquals("history", CommandWords.canonical("history"), "history is its own word, not the admin log");
         assertEquals("geçmiş", CommandWords.display("history", true));
     }
+
+    @Test void wordsAddedIn100() {
+        assertEquals("request", CommandWords.canonical("iste"));
+        assertEquals("accept", CommandWords.canonical("kabul"));
+        assertEquals("deny", CommandWords.canonical("reddet"));
+        assertEquals("relist", CommandWords.canonical("yenidensat"));
+        assertEquals("withdraw", CommandWords.canonical("çek"));
+        assertEquals("withdraw", CommandWords.canonical("cek"));
+        assertEquals("stats", CommandWords.canonical("İSTATİSTİK"));
+        assertEquals("çek", CommandWords.display("withdraw", true));
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (String word : CommandWords.turkish().values()) assertTrue(seen.add(CommandWords.plain(word)), word + " means two things");
+    }
 }
